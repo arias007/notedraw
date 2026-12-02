@@ -1,8 +1,12 @@
+const UNSAFE_RECORD_IDS = new Set(["__proto__", "constructor", "prototype"]);
+
 function recordId(record) {
-  if (typeof record?.id === "string") {
+  if (typeof record?.id === "string" && !UNSAFE_RECORD_IDS.has(record.id)) {
     return record.id;
   }
-  return typeof record?.elementId === "string" ? record.elementId : "";
+  return typeof record?.elementId === "string" && !UNSAFE_RECORD_IDS.has(record.elementId)
+    ? record.elementId
+    : "";
 }
 
 function mergeRetainedRecords(latestRecords, incomingRecords) {
