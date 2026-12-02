@@ -161,7 +161,19 @@ import {
   buildFountainPenSegments,
   straightenWatercolorPoints
 } from "./stroke-dynamics.mjs";
-import { pickAnchoredTextHighlightLine, pickTextHighlightLine } from "./text-highlight.mjs";
+import {
+  createBlockAnchor,
+  normalizeBlockAnchor,
+  resolveBlockAnchorOffset,
+  safeBlockCorrection
+} from "./block-anchor.mjs";
+import {
+  assembleHighlightPolyline,
+  mergeLineRects,
+  pickAnchoredTextHighlightLine,
+  pickTextHighlightLine,
+  resamplePolyline
+} from "./text-highlight.mjs";
 import { layoutMindMap, parseMarkdownMindMap, replaceMarkdownMindMapNodeText } from "./mind-map.mjs";
 import { createAsyncCommitBarrier, hoistPlainTextMarker } from "./text-edit-utils.mjs";
 import {
@@ -1360,6 +1372,10 @@ var DEFAULT_SETTINGS = {
 };
 var METADATA_PROPERTY_SELECTOR = ".metadata-property";
 var MARKDOWN_TEXT_SELECTOR = "h1,h2,h3,h4,h5,h6,p,li,blockquote,pre,td,th,.callout-content";
+// Display math is not text: it renders into SVG/MathML with no usable text
+// nodes, so the text scanner never sees it and a text watercolor stroke
+// cannot bind to it. These are matched on their own below.
+var MARKDOWN_MATH_SELECTOR = ".math-block,.math-display,div.math,.katex-display,mjx-container[display=\"true\"]";
 var MARKDOWN_EMBED_SELECTOR = ".internal-embed,.markdown-embed,.markdown-embed-content";
 var NOTE_FLOW_RENDERED_OWNER_SELECTOR = [
   ".el-p",
@@ -2140,6 +2156,12 @@ var NoteDrawPlugin = class extends Plugin {
     if (!storageKey || !data) {
       return null;
     }
+    if (!(this.committedGeometry instanceof Map)) {
+      this.committedGeometry = new Map();
+    }
+    // Every commit path funnels through here, so this is the single place that
+    // decides "this geometry is now the truth on disk".
+    this.committedGeometry.set(storageKey, this.geometrySignature(data));
     const normalized = normalizeDrawingData(data, file);
     this.drawingCommitSnapshots.set(storageKey, {
       data: normalized,
@@ -5824,8 +5846,55 @@ var NoteDrawPlugin = class extends Plugin {
       this.portableBundles.delete(this.portableBundles.keys().next().value);
     }
   }
+  // A cheap, stable fingerprint of every stroke's committed geometry.
+  geometrySignature(data) {
+    const strokes = Array.isArray(data?.strokes) ? data.strokes : [];
+    let hash = 2166136261;
+    const mix = (value) => {
+      const text = String(value);
+      for (let index = 0; index < text.length; index += 1) {
+        hash ^= text.charCodeAt(index);
+        hash = Math.imul(hash, 16777619);
+      }
+    };
+    for (const stroke of strokes) {
+      mix(stroke?.elementId || "");
+      mix((stroke?.points || []).length);
+      const points = stroke?.points || [];
+      const step = Math.max(1, Math.floor(points.length / 24));
+      for (let index = 0; index < points.length; index += step) {
+        const point = points[index];
+        mix(Math.round(Number(point?.x || 0) * 1e4));
+        mix(Math.round(Number(point?.y || 0) * 1e4));
+      }
+      mix(Math.round(Number(stroke?.width || 0) * 100));
+    }
+    return (hash >>> 0).toString(16);
+  }
+  committedGeometrySignature(path) {
+    if (!this.committedGeometry || typeof this.committedGeometry.get !== "function") {
+      return "";
+    }
+    return this.committedGeometry.get(path) || "";
+  }
   scheduleDrawingSave(file, data, options = {}) {
     const path = this.drawingStorageKey(file);
+    // ★★ Geometry may only reach the disk after a real user edit. Layout and
+    // projection passes move points in memory on purpose, and if one of those
+    // movements is ever persisted the drawing "changes by itself". Compare the
+    // geometry against what was last committed and drop the write when nothing
+    // a user did produced it.
+    if (options.userOperation !== true && options.replace !== true) {
+      const committed = this.committedGeometrySignature?.(path);
+      const current = this.geometrySignature?.(data);
+      if (committed && current && committed === current) {
+        return false;
+      }
+      if (committed && current && committed !== current) {
+        // A non-user write that would change geometry is refused outright.
+        return false;
+      }
+    }
     if (options.replace !== true && options.userOperation !== true) {
       this.suppressedDrawingSaves.push({
         at: Date.now(),
@@ -8138,6 +8207,9 @@ var PreviewDrawingController = class {
     this.embedGeometryTokens.clear();
     this.releaseCanvasImageCache();
     this.canonicalProjectionPoints.clear();
+    // The document high-water mark belongs to one file; carrying it across a
+    // file switch would keep the previous note's height.
+    this.canvasDocumentHighWater = 0;
     this.responsiveLayoutSignature = "";
     this.responsivePointsInitialized = false;
     this.responsiveLayoutContext = null;
@@ -11482,6 +11554,29 @@ var PreviewDrawingController = class {
     return (clientY - canvasRect.top) / Math.max(0.01, canvasScaleY) + this.canvasWindowTop;
   }
   captureResponsivePoint(point, context = this.getResponsiveLayoutContext()) {
+    // ★★★ THE closed loop, and the reason a finished drawing drifts on reopen
+    // or on a view switch:
+    //
+    //     docY → projectResponsivePoint → point.y → captureResponsivePoint → docY
+    //
+    // point.y is a *rendered* value derived from docY and the canvas height.
+    // Re-deriving docY from it makes the position depend on how many layout
+    // passes have run, so every reopen / view switch nudged the ink a little
+    // further until everything collapsed at the top of the note.
+    //
+    // A point that already has an absolute document row is already correct:
+    // re-capturing must leave it exactly as it is. Only points without one
+    // (drawings made before this field existed) get a first baseline here.
+    const anchor = point?.anchor;
+    const existingDocY = Number(anchor?.docY);
+    const existingDocWidth = Number(anchor?.docWidth);
+    const frameWidth = Number(context?.frame?.width) || 0;
+    const laneUnchanged = Number.isFinite(existingDocWidth) && existingDocWidth > 0
+      && frameWidth > 0
+      && Math.abs(frameWidth - existingDocWidth) / existingDocWidth <= 0.2;
+    if (Number.isFinite(existingDocY) && laneUnchanged) {
+      return point;
+    }
     const canvasX = clamp(Number(point?.x || 0), 0, 1) * this.canvasWidth();
     const canvasY = clamp(Number(point?.y || 0), 0, 1) * this.canvasHeight();
     const lineLocation = this.captureLineLocation(canvasX, canvasY, context);
@@ -11507,9 +11602,14 @@ var PreviewDrawingController = class {
       if (stroke?.points?.length && !isConnectorStroke(stroke)) {
         stroke.points = stroke.points.map((point) => this.captureResponsivePoint(point, context));
         this.captureNoteFlowResponsiveAnchors(stroke, context);
-        this.captureElementLayoutForStroke(stroke, context, index);
+        this.captureElementLayoutForStroke(stroke, context, index, {
+          userOperation: options.userOperation === true
+        });
       }
     }
+    // Free ink also gets a paragraph anchor, so a scribble over a heading
+    // follows that heading instead of the raw pixel row it happened to cover.
+    // Free ink keeps its absolute coordinates; no paragraph anchor is recorded.
     // A freehand stroke has no flow reservation and no proximity binding.
     // Capturing it must not rebuild relations for every existing stroke: a
     // fresh drawing should never cause old drawings to be projected again.
@@ -11564,6 +11664,13 @@ var PreviewDrawingController = class {
       return null;
     }
     const previousLayout = normalizeElementLayout(stroke.layout);
+    if (previousLayout && !options.userOperation) {
+      // ★ Same closed loop as captureResponsivePoint, one level up:
+      //   layout.box → projectElementLayout → rendered bounds → layout.box
+      // A layout-driven recapture must not rewrite geometry from the geometry it
+      // just produced. Only a real user edit may become the new truth.
+      return previousLayout;
+    }
     // Capturing rewrites the stored geometry from whatever is on screen. On a
     // transient frame (mid view-switch, software keyboard, split pane barely
     // laid out) that bakes the transient geometry into the drawing, which is
@@ -11690,11 +11797,19 @@ var PreviewDrawingController = class {
     if (Math.abs(sourceWidth - nextWidth) < 0.01 && Math.abs(sourceHeight - nextHeight) < 0.01) {
       return;
     }
-    const preserve = (points) => (Array.isArray(points) ? points : []).map((point) => ({
-      ...point,
-      x: clamp(Number(point?.x || 0) * sourceWidth / Math.max(1, nextWidth), 0, 1),
-      y: clamp(Number(point?.y || 0) * sourceHeight / Math.max(1, nextHeight), 0, 1)
-    }));
+    const preserve = (points) => (Array.isArray(points) ? points : []).map((point) => {
+      // A point with absolute document coordinates is already correct in the
+      // new geometry; scaling it here would convert absolute → ratio → absolute
+      // and lose precision on every rotation or resize.
+      if (Number.isFinite(Number(point?.anchor?.docY))) {
+        return point;
+      }
+      return {
+        ...point,
+        x: clamp(Number(point?.x || 0) * sourceWidth / Math.max(1, nextWidth), 0, 1),
+        y: clamp(Number(point?.y || 0) * sourceHeight / Math.max(1, nextHeight), 0, 1)
+      };
+    });
     for (const stroke of this.drawingData?.strokes || []) {
       stroke.points = preserve(stroke.points);
     }
@@ -12008,6 +12123,33 @@ var PreviewDrawingController = class {
         });
         continue;
       }
+      // ★ Anchor authority, highest first:
+      //   1. 文字 (textAnchor v2)  — the characters it covers decide everything
+      //   2. 段落 (blockAnchor)    — paragraph position, with line/height only
+      //                              as an auxiliary hint for intra-block offset
+      //   3. 元素布局 (layout)     — width-ratio scaling
+      //   4. 绝对像素              — last resort
+      // Exactly one mechanism owns a stroke's position. If the highest available
+      // anchor is text or paragraph, layout projection must stand down, or the
+      // two would trade the ink back and forth on every pass.
+      const authority = this.strokeAnchorAuthority(stroke);
+      if (authority === "text" || authority === "block") {
+        // Anchored ink keeps its absolute document row. Points are normalised
+        // against the document height, so switching view (reading ↔ source) or
+        // a keyboard opening changes the height and the same stored y lands on
+        // a different absolute row — the "position lost after switching view"
+        // report. projectResponsivePoint with line anchors disabled maps the
+        // recorded docY straight through while the content lane is unchanged,
+        // then the anchor restore below refines it from the DOM.
+        stroke.points = stroke.points.map((point) => projectResponsivePoint(point, {
+          canvasWidth: this.canvasWidth(),
+          canvasHeight: this.canvasHeight(),
+          frame: context.frame,
+          lineToCanvasY,
+          allowLineAnchor: false
+        }));
+        continue;
+      }
       const layout = normalizeElementLayout(stroke.layout);
       const box = layout?.id ? projectedById.get(layout.id) : null;
       if (layout && box) {
@@ -12037,11 +12179,17 @@ var PreviewDrawingController = class {
           stroke.previewHeight = metrics.previewHeight;
         }
       } else {
+        // No element layout and no anchor: the point's own absolute document
+        // coordinates are all there is. `allowLineAnchor: false` selects that
+        // path, so a taller/shorter document cannot move it. Line anchors are
+        // only meaningful for ink that is being corrected after the note text
+        // itself changed.
         stroke.points = sourcePoints.map((point) => projectResponsivePoint(point, {
           canvasWidth: this.canvasWidth(),
           canvasHeight: this.canvasHeight(),
           frame: context.frame,
-          lineToCanvasY
+          lineToCanvasY,
+          allowLineAnchor: false
         }));
       }
     }
@@ -12103,13 +12251,30 @@ var PreviewDrawingController = class {
       width = Math.max(1, Math.round(measured.width));
       const measuredHeight = Math.max(1, Math.round(measured.height));
       const extentFrame = measureResponsiveContentFrame(this.previewEl, this.surfaceType, width, this.canvas, visualScale);
-      height = this.drawingsLoaded
-        ? estimateStableElementLayoutExtent((this.drawingData?.strokes || []).map((stroke) => stroke.layout), {
-          canvasWidth: width,
-          frame: extentFrame,
-          minHeight: measuredHeight
-        })
-        : measuredHeight;
+      // ★ The document height must never be derived from where the strokes are
+      // rendered. It used to be estimated from every stroke's layout box, which
+      // closed a loop: docY → canvas height → rendered y → docY. Each pass
+      // rewrote the coordinates and the ink flipped in and out of the canvas
+      // window ("sometimes there, sometimes gone").
+      // It is now the DOM height, extended monotonically so ink drawn below the
+      // last paragraph still has room. Monotone means it can only grow, so it
+      // can never oscillate.
+      {
+        const domHeight = measuredHeight;
+        const extentPad = 240;
+        let maxDocY = 0;
+        for (const stroke of this.drawingData?.strokes || []) {
+          for (const point of stroke?.points || []) {
+            const docY = Number(point?.anchor?.docY);
+            if (Number.isFinite(docY) && docY > maxDocY) {
+              maxDocY = docY;
+            }
+          }
+        }
+        const highWater = Math.max(this.canvasDocumentHighWater || 0, maxDocY + extentPad);
+        this.canvasDocumentHighWater = highWater;
+        height = Math.max(domHeight, Math.ceil(highWater));
+      }
     } else {
       width = this.canvasCssWidth;
       height = this.canvasCssHeight;
@@ -12273,6 +12438,22 @@ var PreviewDrawingController = class {
         this.scheduleResponsiveProjectionSettle(this.readingProjectionGateUntil - Date.now() + 120, {
           preserveNoteFlowAbsolute: options.preserveNoteFlowAbsolute === true && previousCanvasWidth > 1 && previousCanvasHeight > 1
         });
+      } else if (this.isOrientationFlip(previousCanvasWidth, previousCanvasHeight)) {
+        // Rotating the device is not a text reflow: the note got a different
+        // window, not different content. Projecting here would scale every
+        // stroke by the aspect ratio (twice — once here, once by the resolver)
+        // and the drawing visibly shrank. Keep the absolute geometry, then
+        // re-capture the basis once the new frame has settled.
+        this.orientationShiftAt = Date.now();
+        this.preserveAbsoluteStrokePlacement(previousCanvasWidth, previousCanvasHeight);
+        this.responsiveLayoutSignature = "";
+        this.scheduleOrientationRecapture();
+      } else if (Date.now() - (this.orientationShiftAt || 0) < 900) {
+        // Still inside the rotation settle window. The stored anchor basis
+        // describes the previous orientation, so projecting now would scale the
+        // ink by the old-to-new lane ratio. Hold the absolute geometry and let
+        // scheduleOrientationRecapture() re-establish the basis first.
+        this.preserveAbsoluteStrokePlacement(previousCanvasWidth, previousCanvasHeight);
       } else if (!this.responsivePointsInitialized || signature !== this.responsiveLayoutSignature) {
         this.responsiveLayoutContext = null;
         const context = this.getResponsiveLayoutContext(true);
@@ -14053,7 +14234,7 @@ var PreviewDrawingController = class {
         }, 0);
       }
     }
-    this.captureResponsiveAnchorsForIndexes(this.getSelectedStrokeIndexes());
+    this.captureResponsiveAnchorsForIndexes(this.getSelectedStrokeIndexes(), { userOperation: true });
     this.redoStack = [];
     this.invalidateStaticCache();
     this.plugin.scheduleDrawingSave(this.file, this.drawingData, { userOperation: true });
@@ -17117,7 +17298,11 @@ var PreviewDrawingController = class {
         }
       }
       this.reconcileAutoNoteFlowMarkdownSpans();
-      this.captureResponsiveAnchorsForIndexes(affectedIndexes);
+      this.captureResponsiveAnchorsForIndexes(affectedIndexes, { userOperation: true });
+      // A user drag is the authoritative edit — including for a text highlight
+      // the user deliberately moved onto other words. Rebind its characters
+      // here, before the restore pass, so it does not snap back to the old text.
+      this.rebindTextHighlightAnchorsAtCurrentPosition(affectedIndexes);
       // Keep the old reservation until the replacement is ready. Clearing it
       // here exposes one paint with collapsed Markdown and is the source of
       // the visible overlap/blank jump between pointer-up and final settlement.
@@ -17823,7 +18008,7 @@ var PreviewDrawingController = class {
       this.flushSelectedResizeNoteFlowLayout();
       const resizedIndexes = Array.from(this.resizeSelectionOriginalStrokes?.keys() || []);
       this.detachTextHighlightAnchors(resizedIndexes);
-      this.captureResponsiveAnchorsForIndexes(resizedIndexes);
+      this.captureResponsiveAnchorsForIndexes(resizedIndexes, { userOperation: true });
       this.syncBoundConnectors({ elementIds: this.connectorTargetIdsForStrokeIndexes(resizedIndexes) });
       this.redoStack = [];
       this.plugin.scheduleDrawingSave(this.file, this.drawingData, { userOperation: true });
@@ -18016,10 +18201,13 @@ var PreviewDrawingController = class {
     const scaleY = canvasRect.height / Math.max(1, this.canvasRenderHeight);
     const canvasPoint = this.pointToCanvas(point);
     const clientX = canvasRect.left + canvasPoint.x * scaleX;
-    const lineCenterY = lineRect.top + lineRect.height * 0.58;
+    // A formula is a box, not a text baseline: aim at its middle.
+    const lineCenterY = lineRect.top + lineRect.height * (lineRect.kind === "math" ? 0.5 : 0.58);
     return {
       ...point,
-      x: clamp((clamp(clientX, lineRect.left, lineRect.right) - canvasRect.left) / scaleX / canvasWidth, 0, 1),
+      // Keep the ink where the hand put it horizontally; only the row snaps to
+      // the text line. Clamping x here pulled strokes inward at every indent.
+      x: clamp((clientX - canvasRect.left) / scaleX / canvasWidth, 0, 1),
       y: clamp(((lineCenterY - canvasRect.top) / scaleY + this.canvasWindowTop) / this.canvasHeight(), 0, 1)
     };
   }
@@ -18033,34 +18221,632 @@ var PreviewDrawingController = class {
   }
   captureTextHighlightAnchor(stroke, lineRect) {
     const canvasRect = this.canvas?.getBoundingClientRect?.();
-    if (!stroke?.points?.length || !canvasRect?.width || !lineRect?.width
-      || !Number.isFinite(lineRect.lineStart)) {
+    if (!stroke?.points?.length || !canvasRect?.width || !lineRect?.width) {
       return false;
     }
+    // Display math has no characters, but it is still content: bind the stroke
+    // to the formula's own box so it moves with the formula, not with a pixel
+    // row. Matched later by the formula text itself.
+    if (lineRect.kind === "math") {
+      return this.captureMathHighlightAnchor(stroke, lineRect, canvasRect);
+    }
+    // Character anchors do not need a source line number. Mobile reading view
+    // often ships paragraphs without data-line, and requiring it silently
+    // downgraded every highlight to the fragile layout path.
+    const anchorLineStart = Number.isFinite(lineRect.lineStart) ? lineRect.lineStart : 0;
+    const anchorLineEnd = Number.isFinite(lineRect.lineEnd) ? lineRect.lineEnd : anchorLineStart;
     const owner = this.ensureMarkdownBlockRecord(lineRect.element);
     if (!owner?.id) {
       return false;
     }
     const scaleX = canvasRect.width / Math.max(1, this.canvasWidth());
+    const scaleY = canvasRect.height / Math.max(1, this.canvasRenderHeight);
+    const clientPoints = stroke.points.map((point) => {
+      const canvasPoint = this.pointToCanvas(point);
+      return {
+        x: canvasRect.left + canvasPoint.x * scaleX,
+        y: canvasRect.top + (canvasPoint.y - this.canvasWindowTop) * scaleY
+      };
+    });
+    // Character range: map each sample point onto the character that sits
+    // under it, using per-character rects. Caret APIs answer "offset 0" when
+    // they are unsure, and a degenerate 0..0 range is worse than no anchor at
+    // all — it pins the ink to the first character of the paragraph.
+    const ownerElement = lineRect.element || this.markdownBlockElements?.get?.(owner.id) || null;
+    let charStart = null;
+    let charEnd = null;
+    let blockText = "";
+    if (ownerElement) {
+      const { rects, text } = blockCharRects(ownerElement);
+      blockText = text;
+      const sampleIndexes = Array.from(new Set([
+        0,
+        Math.floor((clientPoints.length - 1) / 2),
+        clientPoints.length - 1
+      ]));
+      for (const index of sampleIndexes) {
+        const offset = blockOffsetAtClientPoint(rects, clientPoints[index]);
+        if (!Number.isFinite(offset)) {
+          continue;
+        }
+        charStart = charStart === null ? offset : Math.min(charStart, offset);
+        charEnd = charEnd === null ? offset : Math.max(charEnd, offset);
+      }
+    }
+    const hasRange = charStart !== null && charEnd !== null && charEnd > charStart;
+    const chars = hasRange ? blockText.slice(charStart, charEnd + 1).trim() : "";
+    // A range that maps to whitespace only is not a binding.
+    const usableRange = hasRange && chars.length > 0;
     stroke.textAnchor = {
+      v: usableRange ? 2 : 1,
       mode: "hard",
       ownerType: "markdown",
       ownerId: owner.id,
       path: normalizeVaultPath(lineRect.sourcePath || owner.path),
-      lineStart: lineRect.lineStart,
-      lineEnd: Number.isFinite(lineRect.lineEnd) ? lineRect.lineEnd : lineRect.lineStart,
+      lineStart: anchorLineStart,
+      lineEnd: anchorLineEnd,
       blockId: owner.id,
       textHint: owner.textHint || normalizeRenderedText(lineRect.element?.innerText || "").slice(0, 240),
       baseline: 0.58,
       lineIndex: Number.isInteger(lineRect.lineIndex) ? lineRect.lineIndex : null,
       lineKey: typeof lineRect.lineKey === "string" ? lineRect.lineKey : "",
-      u: stroke.points.map((point) => {
-        const canvasPoint = this.pointToCanvas(point);
-        const clientX = canvasRect.left + canvasPoint.x * scaleX;
-        return clamp((clientX - lineRect.left) / Math.max(1, lineRect.width), 0, 1);
-      })
+      charStart: usableRange ? charStart : null,
+      charEnd: usableRange ? charEnd : null,
+      chars: chars.slice(0, 240),
+      // ★ Do not clamp to 0..1: ink drawn over a bullet, a quote bar or the
+      // indent margin legitimately starts left of the text. Clamping squeezed
+      // it inward on every restore, which is the "sinks into the indent" bug.
+      u: clientPoints.map((point) => clamp((point.x - lineRect.left) / Math.max(1, lineRect.width), -1.5, 2.5))
     };
     return true;
+  }
+  captureMathHighlightAnchor(stroke, lineRect, canvasRect) {
+    const scaleX = canvasRect.width / Math.max(1, this.canvasWidth());
+    const hint = mathElementText(lineRect.element) || String(lineRect.mathHint || "");
+    if (!hint) {
+      // A formula we cannot name again is not bindable; leave it absolute
+      // rather than guessing which of several formulas it belonged to.
+      return false;
+    }
+    const clientPoints = stroke.points.map((point) => {
+      const canvasPoint = this.pointToCanvas(point);
+      return {
+        x: canvasRect.left + canvasPoint.x * scaleX,
+        y: canvasRect.top + (canvasPoint.y - this.canvasWindowTop) * (canvasRect.height / Math.max(1, this.canvasRenderHeight))
+      };
+    });
+    const blockId = String(lineRect.element?.dataset?.noteDrawMarkdownBlockId || "");
+    stroke.textAnchor = {
+      v: 3,
+      mode: "hard",
+      kind: "math",
+      ownerType: "math",
+      ownerId: blockId || `math:${hashString(hint)}`,
+      path: normalizeVaultPath(lineRect.sourcePath || this.file?.path || ""),
+      lineStart: Number.isFinite(lineRect.lineStart) ? lineRect.lineStart : 0,
+      lineEnd: Number.isFinite(lineRect.lineEnd) ? lineRect.lineEnd : (Number.isFinite(lineRect.lineStart) ? lineRect.lineStart : 0),
+      blockId,
+      chars: hint.slice(0, 240),
+      baseline: 0.5,
+      lineIndex: Number.isFinite(lineRect.mathIndex) ? lineRect.mathIndex : null,
+      lineKey: "",
+      charStart: null,
+      charEnd: null,
+      u: clientPoints.map((point) => clamp((point.x - lineRect.left) / Math.max(1, lineRect.width), -1.5, 2.5))
+    };
+    return true;
+  }
+  // Is the current frame a representative layout? Reading during a resize,
+  // rotation or view swap gives line boxes that do not describe the final
+  // render, and any geometry derived from them is wrong.
+  isResponsiveCaptureFrameStableForText() {
+    if (this.surfaceType !== "preview") {
+      return false;
+    }
+    if (this.readingSurfaceSettling || this.responsiveProjectionPending) {
+      return false;
+    }
+    if (this.isReadingZoomInteractionActive?.()) {
+      return false;
+    }
+    const context = this.getResponsiveLayoutContext(false);
+    if (!isStableResponsiveCaptureFrame(this.canvasWidth(), context?.frame)) {
+      return false;
+    }
+    const canvasRect = this.canvas?.getBoundingClientRect?.();
+    if (!canvasRect || canvasRect.width <= 1 || canvasRect.height <= 1) {
+      return false;
+    }
+    return true;
+  }
+  // Does the freshly measured text geometry physically match the characters the
+  // anchor claims to cover? Used to reject transient (mid-rotation, mid-switch,
+  // half-rendered) measurements that would otherwise be baked in as the new
+  // truth and permanently shrink the stroke.
+  isMeasuredHighlightPlausible(stroke, lineRects) {
+    if (!Array.isArray(lineRects) || !lineRects.length) {
+      return false;
+    }
+    for (const rect of lineRects) {
+      if (!(rect.width > 1) || !(rect.height > 1)) {
+        return false;
+      }
+    }
+    const anchor = normalizeTextHighlightAnchor(stroke?.textAnchor);
+    if (!anchor) {
+      return true;
+    }
+    // Display math is one object; only its box has to be sane.
+    if (anchor.kind === "math") {
+      return true;
+    }
+    const charCount = Array.isArray(anchor.chars) ? anchor.chars.length : (anchor.chars || "").length;
+    if (!(charCount > 0)) {
+      return true;
+    }
+    const totalWidth = lineRects.reduce((sum, rect) => sum + rect.width, 0);
+    const lineHeight = lineRects.reduce((sum, rect) => sum + rect.height, 0) / lineRects.length;
+    // A line box is ~1.3-1.6x the font size; a CJK glyph is about one font size
+    // wide, a Latin glyph roughly half. Require at least a third of that per
+    // character. Anything smaller is a half-laid-out frame, not a real render.
+    const minWidthPerChar = Math.max(2, lineHeight * 0.34);
+    const expectedMin = charCount * minWidthPerChar * 0.5;
+    if (totalWidth < expectedMin) {
+      return false;
+    }
+    // A single highlight also cannot be absurdly wide for its characters.
+    const maxWidth = charCount * lineHeight * 3;
+    if (totalWidth > maxWidth * Math.max(1, lineRects.length)) {
+      return false;
+    }
+    return true;
+  }
+  // Lay a highlight stroke exactly over the text boxes it covers.
+  applyTextHighlightAnchorRects(stroke, lineRects) {
+    const canvasRect = this.canvas?.getBoundingClientRect?.();
+    if (!canvasRect || canvasRect.width <= 1 || !Array.isArray(lineRects) || !lineRects.length) {
+      return false;
+    }
+    // ★ The canvas is only the visible window, while points are stored in
+    // document space (canvasWindowTop + canvasHeight). A block that is scrolled
+    // out of view reports client rects outside the window; mapping those and
+    // clamping would pile the ink onto the first or last row of the document.
+    // Only rewrite geometry when the whole target is actually on screen — the
+    // next pass after scrolling places it correctly.
+    const onScreen = lineRects.every((rect) => rect.bottom >= canvasRect.top - 4 && rect.top <= canvasRect.bottom + 4);
+    if (!onScreen) {
+      return false;
+    }
+    // ★★ A measurement is only allowed to become the new geometry if it is
+    // physically plausible. Mid-rotation and mid-view-switch the DOM reports
+    // half-laid-out line boxes (a 3-character highlight measured at 12 px), and
+    // writing that back shrank the stroke permanently — "every rotation makes
+    // it smaller". Verify the measured span against the characters it claims to
+    // cover before accepting it.
+    if (!this.isMeasuredHighlightPlausible(stroke, lineRects)) {
+      return false;
+    }
+    const anchor = normalizeTextHighlightAnchor(stroke?.textAnchor);
+    const baseline = anchor?.kind === "math" ? 0.5 : (anchor?.baseline ?? 0.58);
+    const polyline = assembleHighlightPolyline(lineRects, baseline);
+    if (polyline.length < 2) {
+      return false;
+    }
+    const sampled = resamplePolyline(polyline, Math.max(2, stroke.points?.length || 2));
+    const scaleX = canvasRect.width / Math.max(1, this.canvasWidth());
+    const scaleY = canvasRect.height / Math.max(1, this.canvasRenderHeight);
+    const frame = this.getResponsiveLayoutContext(false)?.frame || null;
+    const frameLeft = Number(frame?.left) || 0;
+    const frameWidth = Math.max(1, Number(frame?.width) || this.canvasWidth());
+    const next = sampled.map((point, index) => {
+      // Client rect → absolute document coordinates. This is a real
+      // measurement, so it is allowed to become the new truth.
+      const docX = (point.x - canvasRect.left) / Math.max(0.0001, scaleX);
+      const docY = (point.y - canvasRect.top) / Math.max(0.0001, scaleY) + this.canvasWindowTop;
+      const updated = this.writeAbsoluteAnchor(stroke.points?.[index] || { anchor: null }, docX, docY, frameWidth, frameLeft);
+      return {
+        ...updated,
+        x: clamp(docX / this.canvasWidth(), 0, 1),
+        y: clamp(docY / this.canvasHeight(), 0, 1)
+      };
+    });
+    if (sameStrokePointPath(stroke.points, next)) {
+      return false;
+    }
+    stroke.points = next;
+    return true;
+  }
+  // Which markdown block does this stroke belong to, and where inside it?
+  // A block that merely overlaps is not enough — the stroke's centre has to be
+  // near it, otherwise a scribble in the empty margin would adopt whatever
+  // paragraph happens to be beside it.
+  captureBlockAnchorsForIndexes(indexes, context = this.getResponsiveLayoutContext(), options = {}) {
+    if (this.surfaceType !== "preview" || !this.canvas || !this.markdownBlockElements?.size) {
+      return false;
+    }
+    if (!isStableResponsiveCaptureFrame(this.canvasWidth(), context?.frame)) {
+      return false;
+    }
+    const canvasRect = this.canvas.getBoundingClientRect?.();
+    if (!canvasRect || canvasRect.width <= 1) {
+      return false;
+    }
+    const scaleX = canvasRect.width / Math.max(1, this.canvasWidth());
+    const scaleY = canvasRect.height / Math.max(1, this.canvasRenderHeight);
+    const list = Array.isArray(indexes) ? indexes : [];
+    let changed = false;
+    const bound = [];
+    for (const index of list) {
+      const stroke = this.drawingData?.strokes?.[index];
+      if (!stroke?.points?.length || isConnectorStroke(stroke)) {
+        continue;
+      }
+      if (this.isTextHighlightStroke(stroke) || normalizeNoteFlow(stroke.noteFlow)) {
+        continue;
+      }
+      // ★ Same loop, third place: blockAnchor → restoreBlockAnchors shifts the
+      // ink → new rendered position → blockAnchor. Re-deriving the anchor from
+      // the position it just produced makes it drift. A layout-driven pass must
+      // leave an existing anchor alone; only a user edit may re-baseline it.
+      if (normalizeBlockAnchor(stroke.blockAnchor) && options?.userOperation !== true) {
+        continue;
+      }
+      const points = stroke.points.map((point) => {
+        const canvasPoint = this.pointToCanvas(point);
+        return {
+          x: canvasRect.left + canvasPoint.x * scaleX,
+          y: canvasRect.top + (canvasPoint.y - this.canvasWindowTop) * scaleY
+        };
+      });
+      const box = {
+        left: Math.min(...points.map((p) => p.x)),
+        right: Math.max(...points.map((p) => p.x)),
+        top: Math.min(...points.map((p) => p.y)),
+        bottom: Math.max(...points.map((p) => p.y))
+      };
+      const centerY = (box.top + box.bottom) / 2;
+      let best = null;
+      for (const [id, element] of this.markdownBlockElements) {
+        if (!element?.getBoundingClientRect) continue;
+        const rect = element.getBoundingClientRect();
+        if (!(rect.width > 1) || !(rect.height > 1)) continue;
+        // Distance from the stroke's centre to this block, 0 when inside.
+        const gap = Math.max(0, rect.top - centerY, centerY - rect.bottom);
+        if (gap > Math.max(48, rect.height * 1.5)) continue;
+        const horizontalGap = Math.max(0, rect.left - box.left, box.right - rect.right);
+        const score = gap * 2 + horizontalGap * 0.35;
+        if (!best || score < best.score) {
+          best = { id, element, rect, score };
+        }
+      }
+      if (!best) {
+        continue;
+      }
+      // Never (re)write an anchor from a paragraph that is not on screen: its
+      // rect may be a stale or half-laid-out measurement, and baking that in
+      // would freeze the ink at a wrong place for good.
+      if (best.rect.bottom < canvasRect.top - 8 || best.rect.top > canvasRect.bottom + 8) {
+        continue;
+      }
+      // Line grid of the owning paragraph, used as the auxiliary offset unit.
+      let blockLines = null;
+      let lineHeight = 0;
+      try {
+        const text = blockTextOf(best.element);
+        const lineRects = text ? blockLineRectsForOffsets(best.element, 0, text.length) : [];
+        if (lineRects.length) {
+          blockLines = lineRects.length;
+          lineHeight = lineRects.reduce((sum, rect) => sum + rect.height, 0) / lineRects.length;
+        }
+      } catch (error) {
+        void error;
+      }
+      const next = createBlockAnchor({
+        id: best.id,
+        path: normalizeVaultPath(this.file?.path || ""),
+        box,
+        rect: best.rect,
+        lineCount: blockLines,
+        lineHeight
+      });
+      if (next) {
+        stroke.blockAnchor = next;
+        changed = true;
+        bound.push(index);
+      }
+    }
+    if (typeof options.onBound === "function") {
+      options.onBound(bound);
+    }
+    return changed;
+  }
+  // Existing drawings predate block anchors. Bind each once, on a settled
+  // frame, and persist — the current position becomes the reference, so from
+  // then on the scribble follows its paragraph instead of the pixel grid.
+  // An orientation flip is a large aspect-ratio change. Smaller window changes
+  // (split panes, a keyboard, a sidebar) are real lane changes and keep the
+  // normal projection path.
+  isOrientationFlip(previousWidth, previousHeight) {
+    const prevW = Number(previousWidth);
+    const prevH = Number(previousHeight);
+    const nextW = this.canvasWidth();
+    const nextH = this.canvasHeight();
+    if (!(prevW > 1) || !(prevH > 1) || !(nextW > 1) || !(nextH > 1)) {
+      return false;
+    }
+    const before = prevW / prevH;
+    const after = nextW / nextH;
+    const ratio = Math.max(before, after) / Math.max(0.001, Math.min(before, after));
+    return ratio > 1.6;
+  }
+  // After a rotation, the ink is at its correct absolute row but every stored
+  // anchor/frame still describes the old window. Re-capture once, from the
+  // settled layout, so later passes project from the new basis instead of the
+  // old one.
+  scheduleOrientationRecapture() {
+    if (this.orientationRecaptureTimer) {
+      window.clearTimeout(this.orientationRecaptureTimer);
+    }
+    this.orientationRecaptureTimer = window.setTimeout(() => {
+      this.orientationRecaptureTimer = null;
+      if (this.destroyed || !this.drawingsLoaded || this.surfaceType !== "preview") {
+        return;
+      }
+      const indexes = (this.drawingData?.strokes || [])
+        .map((stroke, index) => (isConnectorStroke(stroke) ? -1 : index))
+        .filter((index) => index >= 0);
+      if (!indexes.length) {
+        return;
+      }
+      this.responsiveLayoutContext = null;
+      this.captureResponsiveAnchorsForIndexes(indexes);
+      this.invalidateStaticCache();
+      this.requestRender(false);
+    }, 320);
+  }
+  scheduleBlockAnchorBind(delay = 240) {
+    if (this.blockAnchorBindTimer) {
+      return;
+    }
+    const now = Date.now();
+    if (now - (this.lastBlockAnchorBindAt || 0) < 600) {
+      return;
+    }
+    this.blockAnchorBindTimer = window.setTimeout(() => {
+      this.blockAnchorBindTimer = null;
+      if (this.destroyed || !this.drawingsLoaded || this.surfaceType !== "preview") {
+        return;
+      }
+      this.lastBlockAnchorBindAt = Date.now();
+      // Bind in memory only. Saving here would write the drawing file, which
+      // the plugin treats as an external change, which re-runs layout, which
+      // binds again — the "keeps reloading" loop. Persistence rides on the
+      // user's next real edit, and binding is idempotent anyway.
+      // Paragraph anchoring is disabled; free ink keeps absolute coordinates.
+    }, Math.max(0, Number(delay) || 0));
+  }
+  bindLegacyBlockAnchors() {
+    const strokes = this.drawingData?.strokes || [];
+    if (!strokes.length || !this.markdownBlockElements?.size) {
+      return false;
+    }
+    // A failed attempt must not be final: a stroke whose paragraph is scrolled
+    // out of view cannot be bound yet, and giving up on it would leave it
+    // forever on the layout path. Count attempts instead, so scrolling back
+    // lets it bind on a later pass while a genuinely unplaceable stroke stops
+    // being retried.
+    if (!(this.blockAnchorBindAttempts instanceof Map)) {
+      this.blockAnchorBindAttempts = new Map();
+    }
+    const attempts = this.blockAnchorBindAttempts;
+    const pending = [];
+    strokes.forEach((stroke, index) => {
+      if (!stroke?.points?.length || isConnectorStroke(stroke) || this.isTextHighlightStroke(stroke)) {
+        return;
+      }
+      if (normalizeNoteFlow(stroke.noteFlow) || normalizeBlockAnchor(stroke.blockAnchor)) {
+        return;
+      }
+      const key = String(stroke.elementId || stroke.groupId || "") || `idx:${index}`;
+      if ((attempts.get(key) || 0) >= 6) {
+        return;
+      }
+      pending.push({ index, key });
+    });
+    if (!pending.length) {
+      return false;
+    }
+    let bound = [];
+    const changed = this.captureBlockAnchorsForIndexes(
+      pending.map((item) => item.index),
+      undefined,
+      { onBound: (list) => { bound = list; } },
+    );
+    for (const item of pending) {
+      if (bound.includes(item.index)) {
+        attempts.delete(item.key);
+      } else {
+        attempts.set(item.key, (attempts.get(item.key) || 0) + 1);
+      }
+    }
+    return changed;
+  }
+  // Move free ink back onto the paragraph it belongs to. Only translation is
+  // applied: size and shape stay exactly as the user drew them, because a
+  // scribble that changes size on its own is worse than one that is slightly
+  // off. Blocks that are not mounted or not near the viewport are skipped.
+  // After an anchor restore moves a stroke, the per-point document rows it
+  // carries are stale. If they are left alone, the next projection pass maps
+  // the ink back to the old row and repeated view switches drift it. Refresh
+  // them from the geometry that was just committed.
+  // Write absolute document coordinates from a real measurement (a DOM rect),
+  // never from the rendered y. `y * canvasHeight()` is derived data; feeding it
+  // back is exactly the loop that made the ink drift and flicker.
+  writeAbsoluteAnchor(point, docX, docY, frameWidth, frameLeft) {
+    if (!point?.anchor) {
+      return point;
+    }
+    const width = Math.max(1, Number(frameWidth) || 1);
+    return {
+      ...point,
+      anchor: {
+        ...point.anchor,
+        x: clamp((Number(docX) - Number(frameLeft || 0)) / width, -1, 2),
+        docX: clamp(Number(docX), -100_000, 2_000_000),
+        docY: clamp(Number(docY), -100_000, 2_000_000),
+        docWidth: width
+      }
+    };
+  }
+
+  // Which anchor owns this stroke's position. Everything downstream asks this
+  // instead of testing each anchor type on its own — that is what keeps the
+  // mechanisms from fighting over the same ink.
+  strokeAnchorAuthority(stroke) {
+    if (!stroke) {
+      return "none";
+    }
+    const textAnchor = normalizeTextHighlightAnchor(stroke.textAnchor);
+    if (this.isTextHighlightStroke(stroke) && textAnchor && textAnchor.mode !== "detached") {
+      // v2 = character range (authoritative). v1 = pixel ratio on a line, which
+      // is geometry, not text, so it may only be used when no paragraph anchor
+      // applies.
+      if (textAnchor.kind === "math") {
+        return "text";
+      }
+      return textAnchor.charStart !== null ? "text" : "layout";
+    }
+    // ★ No paragraph-anchor tier. It was a fourth mechanism writing positions,
+    // and its own loop (anchor → shift → new position → anchor) is what made
+    // free scribbles drift on reopen. Free ink is absolute; nothing else.
+    return normalizeElementLayout(stroke.layout) ? "layout" : "absolute";
+  }
+  restoreBlockAnchors() {
+    if (this.surfaceType !== "preview" || !this.canvas || !this.markdownBlockElements?.size) {
+      return false;
+    }
+    // Re-entrancy guard: restoring can invalidate caches that schedule another
+    // layout pass. Without this, one stale measurement can ping-pong forever.
+    if (this.blockAnchorRestoreDepth) {
+      return false;
+    }
+    // Never fight an in-flight gesture: while the user is drawing or dragging,
+    // the pointer owns the geometry.
+    if (this.currentStroke || this.draggingStroke || this.resizingSelection) {
+      return false;
+    }
+    const canvasRect = this.canvas.getBoundingClientRect?.();
+    if (!canvasRect || canvasRect.width <= 1) {
+      return false;
+    }
+    const scaleX = canvasRect.width / Math.max(1, this.canvasWidth());
+    const scaleY = canvasRect.height / Math.max(1, this.canvasRenderHeight);
+    let changed = false;
+    this.blockAnchorRestoreDepth = (this.blockAnchorRestoreDepth || 0) + 1;
+    try {
+    for (const stroke of this.drawingData?.strokes || []) {
+      // Only the paragraph anchor decides here. Text-anchored ink is owned by
+      // restoreTextHighlightAnchors, and NoteFlow ink by the flow layout: three
+      // writers on one stroke is exactly the tug-of-war this hierarchy exists
+      // to prevent.
+      if (this.strokeAnchorAuthority(stroke) !== "block") {
+        continue;
+      }
+      const anchor = normalizeBlockAnchor(stroke.blockAnchor);
+      if (!anchor || !stroke.points?.length) {
+        continue;
+      }
+      // An anchor names a block of one note. If the drawing was copied into
+      // another note the ids do not describe this document, so leave the ink
+      // where it is instead of matching a stranger's paragraph.
+      if (anchor.path && this.file?.path && anchor.path !== normalizeVaultPath(this.file.path)) {
+        continue;
+      }
+      const element = this.markdownBlockElements.get(anchor.ownerId);
+      if (!element?.getBoundingClientRect) {
+        continue;
+      }
+      const rect = element.getBoundingClientRect();
+      if (!(rect.width > 1) || !(rect.height > 1)) {
+        continue;
+      }
+      // Off-screen blocks report client rects far outside the canvas; their
+      // geometry cannot be trusted until the user scrolls back.
+      if (rect.bottom < canvasRect.top - 8 || rect.top > canvasRect.bottom + 8) {
+        continue;
+      }
+      const points = stroke.points.map((point) => {
+        const canvasPoint = this.pointToCanvas(point);
+        return {
+          x: canvasRect.left + canvasPoint.x * scaleX,
+          y: canvasRect.top + (canvasPoint.y - this.canvasWindowTop) * scaleY
+        };
+      });
+      const currentTop = Math.min(...points.map((p) => p.y));
+      const currentLeft = Math.min(...points.map((p) => p.x));
+      // Width only rescales the horizontal offset (where on the line the ink
+      // sits). Height is what "another paragraph appeared" changes, so a
+      // proportional jump there means the block really did grow or shrink.
+      let lineCount = null;
+      let lineHeight = 0;
+      try {
+        const text = blockTextOf(element);
+        const lineRects = text ? blockLineRectsForOffsets(element, 0, text.length) : [];
+        if (lineRects.length) {
+          lineCount = lineRects.length;
+          lineHeight = lineRects.reduce((sum, item) => sum + item.height, 0) / lineRects.length;
+        }
+      } catch (error) {
+        void error;
+      }
+      const resolved = resolveBlockAnchorOffset(anchor, { rect, lineCount, lineHeight });
+      if (!resolved) {
+        continue;
+      }
+      const targetTop = resolved.top;
+      const targetLeft = resolved.left;
+      const deltaX0 = resolved.widthChanged ? targetLeft - currentLeft : 0;
+      // Guard: never teleport. A large correction means the anchor is stale
+      // (paragraph recreated elsewhere), and moving the ink there would look
+      // like the bug it is trying to fix.
+      const correction = safeBlockCorrection({
+        deltaY: targetTop - currentTop,
+        deltaX: deltaX0,
+        rect,
+        surfaceWidth: canvasRect.width
+      });
+      if (!correction) {
+        continue;
+      }
+      const { deltaX, deltaY } = correction;
+      // A block correction is a pure translation in document pixels. Update the
+      // absolute coordinates by that delta; never recompute them from a ratio.
+      const moveX = deltaX / Math.max(0.0001, scaleX);
+      const moveY = deltaY / Math.max(0.0001, scaleY);
+      const frame = this.getResponsiveLayoutContext(false)?.frame || null;
+      const frameLeft = Number(frame?.left) || 0;
+      const frameWidth = Math.max(1, Number(frame?.width) || this.canvasWidth());
+      const nextPoints = stroke.points.map((point) => {
+        const anchor = point?.anchor;
+        const docX = (Number.isFinite(Number(anchor?.docX)) ? Number(anchor.docX) : Number(point.x) * this.canvasWidth()) + moveX;
+        const docY = (Number.isFinite(Number(anchor?.docY)) ? Number(anchor.docY) : Number(point.y) * this.canvasHeight()) + moveY;
+        const updated = this.writeAbsoluteAnchor(point, docX, docY, frameWidth, frameLeft);
+        return {
+          ...updated,
+          x: clamp(docX / this.canvasWidth(), 0, 1),
+          y: clamp(docY / this.canvasHeight(), 0, 1)
+        };
+      });
+      if (sameStrokePointPath(stroke.points, nextPoints, 1e-5)) {
+        continue;
+      }
+      stroke.points = nextPoints;
+      changed = true;
+    }
+    } finally {
+      this.blockAnchorRestoreDepth = (this.blockAnchorRestoreDepth || 1) - 1;
+    }
+    return changed;
   }
   restoreTextHighlightAnchors() {
     return this.restoreTextHighlightAnchorsForOwners(null);
@@ -18070,6 +18856,16 @@ var PreviewDrawingController = class {
     return ownerIds.size ? this.restoreTextHighlightAnchorsForOwners(ownerIds) : false;
   }
   restoreTextHighlightAnchorsForOwners(ownerIds = null) {
+    // ★ Rotation and view switching re-lay-out the DOM for several hundred ms.
+    // During that window the line boxes are transitional, and writing geometry
+    // from them is exactly how a finished highlight ended up permanently
+    // smaller. Skip entirely; the next settled pass places it correctly.
+    if (Date.now() - (this.orientationShiftAt || 0) < 900) {
+      return false;
+    }
+    if (!this.isResponsiveCaptureFrameStableForText()) {
+      return false;
+    }
     const anchored = (this.drawingData?.strokes || []).filter((stroke) => {
       if (!this.isTextHighlightStroke(stroke) || !stroke.textAnchor?.path) {
         return false;
@@ -18081,12 +18877,75 @@ var PreviewDrawingController = class {
       return false;
     }
     const lineRects = collectTextLineRectsBelowCanvas(this.canvas, this.previewEl, ownerIds);
+    const mathRects = lineRects.filter((rect) => rect.kind === "math");
     let changed = false;
     for (const stroke of anchored) {
       const anchor = normalizeTextHighlightAnchor(stroke.textAnchor);
-      if (!anchor || anchor.mode === "detached") {
+      if (!anchor || anchor.mode === "detached" || !stroke.points?.length) {
         continue;
       }
+      // ── Display math: the formula's own box is the anchor ──────────────────
+      if (anchor.kind === "math") {
+        const target = mathRects.find((rect) => mathElementText(rect.element) === anchor.chars)
+          || null;
+        if (!target) {
+          // Formula missing (deleted, or this paragraph is not mounted): freeze.
+          continue;
+        }
+        // applyTextHighlightAnchorRects already writes the absolute
+        // coordinates from the DOM measurement; no ratio write-back here.
+        if (this.applyTextHighlightAnchorRects(stroke, [target])) {
+          changed = true;
+        }
+        continue;
+      }
+      // ── v2: the characters are the truth ──────────────────────────────────
+      // Rebuild the geometry from the text boxes those characters occupy right
+      // now. Nothing here reads the previous pixel position, so an unrelated
+      // reflow cannot drag the highlight somewhere else.
+      if (anchor.charStart !== null && anchor.charEnd !== null) {
+        let owner = anchor.ownerId ? this.markdownBlockElements?.get?.(anchor.ownerId) : null;
+        if (!owner && anchor.chars) {
+          // The block record was reassigned (paragraph split/merged, file
+          // restored). Find the paragraph again by the words themselves.
+          for (const element of this.markdownBlockElements?.values?.() || []) {
+            if (element && blockTextOf(element).includes(anchor.chars)) {
+              owner = element;
+              break;
+            }
+          }
+        }
+        if (!owner) {
+          // The paragraph is not mounted in this pass. Keep the last good
+          // geometry instead of re-deriving it from whatever is on screen.
+          continue;
+        }
+        const text = blockTextOf(owner);
+        let start = anchor.charStart;
+        let end = anchor.charEnd;
+        if (anchor.chars) {
+          if (text.slice(start, end + 1) !== anchor.chars) {
+            const found = text.indexOf(anchor.chars);
+            if (found < 0) {
+              // Those words were edited away. Freeze: the user can still move
+              // the ink, but it will not silently jump to neighbouring text.
+              continue;
+            }
+            start = found;
+            end = found + anchor.chars.length - 1;
+          }
+        }
+        const rects = blockLineRectsForOffsets(owner, start, end + 1);
+        if (!rects.length) {
+          // Nothing measurable on this frame: leave the ink exactly as it is.
+          continue;
+        }
+        if (this.applyTextHighlightAnchorRects(stroke, rects)) {
+          changed = true;
+        }
+        continue;
+      }
+      // ── v1 fallback: drawings made before character anchors existed ───────
       const ownerRects = lineRects.filter((rect) => anchor.ownerId && rect.blockId === anchor.ownerId);
       const rangeRects = lineRects.filter((rect) => normalizeVaultPath(rect.sourcePath) === anchor?.path
         && rect.lineStart === anchor.lineStart
@@ -18105,7 +18964,7 @@ var PreviewDrawingController = class {
           lineIndex: anchor.lineIndex,
           preferredY
         });
-      if (!anchor || !lineRect || !stroke.points?.length) {
+      if (!lineRect) {
         continue;
       }
       const canvasRect = this.canvas.getBoundingClientRect();
@@ -18130,7 +18989,180 @@ var PreviewDrawingController = class {
     }
     return changed;
   }
+  // Re-derive the character anchor of a highlight from where it now sits. Used
+  // after a user drags/resizes it: the new position becomes the truth.
+  rebindTextHighlightAnchorsAtCurrentPosition(indexes) {
+    const list = Array.isArray(indexes) ? indexes : this.getSelectedStrokeIndexes();
+    if (!list.length || !this.canvas || this.surfaceType !== "preview") {
+      return false;
+    }
+    const canvasRect = this.canvas.getBoundingClientRect?.();
+    if (!canvasRect || canvasRect.width <= 1) {
+      return false;
+    }
+    const lineRects = collectTextLineRectsBelowCanvas(this.canvas, this.previewEl);
+    if (!lineRects.length) {
+      return false;
+    }
+    const scaleX = canvasRect.width / Math.max(1, this.canvasWidth());
+    const scaleY = canvasRect.height / Math.max(1, this.canvasRenderHeight);
+    let changed = false;
+    for (const index of list) {
+      const stroke = this.drawingData?.strokes?.[index];
+      if (!this.isTextHighlightStroke(stroke) || !stroke.points?.length) {
+        continue;
+      }
+      const clientPoints = stroke.points.map((point) => {
+        const canvasPoint = this.pointToCanvas(point);
+        return {
+          x: canvasRect.left + canvasPoint.x * scaleX,
+          y: canvasRect.top + (canvasPoint.y - this.canvasWindowTop) * scaleY
+        };
+      });
+      const target = pickTextHighlightLine(lineRects, clientPoints, {
+        maxVerticalDistance: Math.max(36, Number(stroke.width || 0) * 1.5),
+        maxHorizontalDistance: 160
+      });
+      if (!target) {
+        // Dropped onto no text at all: detach, so it stays exactly where the
+        // user put it instead of being pulled back by an old anchor.
+        if (stroke.textAnchor && stroke.textAnchor.mode !== "detached") {
+          stroke.textAnchor = { ...stroke.textAnchor, mode: "detached" };
+          changed = true;
+        }
+        continue;
+      }
+      if (this.alignTextHighlightStroke(stroke, target)) {
+        changed = true;
+      }
+    }
+    return changed;
+  }
+  // Highlights drawn before character anchors existed are bound once, and only
+  // when the ink visibly sits on a text line. A weak or ambiguous match is left
+  // alone: an unbound stroke stays where it is, which is the lesser evil.
+  // v1 anchors (pixel-ratio `u`, no characters) are upgraded here too: they are
+  // exactly the strokes that used to slide when a paragraph reflowed.
+  bindLegacyTextHighlights() {
+    const strokes = this.drawingData?.strokes || [];
+    if (!strokes.length || !this.canvas || this.surfaceType !== "preview") {
+      return false;
+    }
+    const attempted = this.textHighlightBindAttempts instanceof Set
+      ? this.textHighlightBindAttempts
+      : (this.textHighlightBindAttempts = new Set());
+    const canvasRect = this.canvas.getBoundingClientRect?.();
+    if (!canvasRect || canvasRect.width <= 1) {
+      return false;
+    }
+    // Only bind on a representative frame. Binding during a view transition or
+    // a half-laid-out pane is how a highlight would get glued to the wrong line
+    // for good.
+    const context = this.getResponsiveLayoutContext(false);
+    if (!isStableResponsiveCaptureFrame(this.canvasWidth(), context?.frame)) {
+      return false;
+    }
+    const lineRects = this.textHighlightLineRects.length
+      ? this.textHighlightLineRects
+      : collectTextLineRectsBelowCanvas(this.canvas, this.previewEl);
+    if (!lineRects.length) {
+      return false;
+    }
+    const scaleX = canvasRect.width / Math.max(1, this.canvasWidth());
+    const scaleY = canvasRect.height / Math.max(1, this.canvasRenderHeight);
+    let changed = false;
+    for (const [index, stroke] of strokes.entries()) {
+      if (!this.isTextHighlightStroke(stroke) || isConnectorStroke(stroke)) {
+        continue;
+      }
+      const existingAnchor = normalizeTextHighlightAnchor(stroke.textAnchor);
+      // Already character-bound (or deliberately detached): nothing to do.
+      if (existingAnchor && (existingAnchor.charStart !== null || existingAnchor.mode === "detached")) {
+        continue;
+      }
+      if (!stroke.points?.length) {
+        continue;
+      }
+      const key = `${stroke.elementId || ""}:${index}`;
+      if (attempted.has(key)) {
+        continue;
+      }
+      const clientPoints = stroke.points.map((point) => {
+        const canvasPoint = this.pointToCanvas(point);
+        return {
+          x: canvasRect.left + canvasPoint.x * scaleX,
+          y: canvasRect.top + (canvasPoint.y - this.canvasWindowTop) * scaleY
+        };
+      });
+      const left = Math.min(...clientPoints.map((point) => point.x));
+      const right = Math.max(...clientPoints.map((point) => point.x));
+      const top = Math.min(...clientPoints.map((point) => point.y));
+      const bottom = Math.max(...clientPoints.map((point) => point.y));
+      const middle = clientPoints[Math.floor((clientPoints.length - 1) / 2)];
+      // Narrow the candidate list first: a note can carry over a thousand line
+      // boxes, and scoring every one of them per stroke is what would make the
+      // one-time legacy bind stall on a phone.
+      const nearRects = lineRects.filter((rect) => rect.bottom >= top - 8 && rect.top <= bottom + 8);
+      if (!nearRects.length) {
+        continue;
+      }
+      // Match on the middle sample: it is the one point that is unambiguously
+      // inside one line even when the highlight wraps onto a second line.
+      const lineRect = nearRects
+        .filter((rect) => middle.y >= rect.top - rect.height * 0.25 && middle.y <= rect.bottom + rect.height * 0.25
+          && middle.x >= rect.left - 24 && middle.x <= rect.right + 24)
+        .sort((a, b) => Math.abs(middle.y - (a.top + a.height * 0.58)) - Math.abs(middle.y - (b.top + b.height * 0.58)))[0] || null;
+      if (!lineRect) {
+        continue;
+      }
+      attempted.add(key);
+      const before = { top, bottom, left, right };
+      const previousAnchor = stroke.textAnchor;
+      const previousPoints = stroke.points.map((point) => ({ ...point }));
+      if (!this.alignTextHighlightStroke(stroke, lineRect)) {
+        continue;
+      }
+      // Never let the one-time bind produce a visible jump. If the derived
+      // geometry lands far from the ink the user is looking at, undo it and
+      // leave the stroke absolute — a stable stroke beats a clever one.
+      const afterPoints = (stroke.points || []).map((point) => {
+        const canvasPoint = this.pointToCanvas(point);
+        return {
+          x: canvasRect.left + canvasPoint.x * scaleX,
+          y: canvasRect.top + (canvasPoint.y - this.canvasWindowTop) * scaleY
+        };
+      });
+      const afterTop = Math.min(...afterPoints.map((point) => point.y));
+      const afterBottom = Math.max(...afterPoints.map((point) => point.y));
+      const afterLeft = Math.min(...afterPoints.map((point) => point.x));
+      const afterRight = Math.max(...afterPoints.map((point) => point.x));
+      const tolerance = Math.max(4, lineRect.height * 1.1);
+      const moved = Math.max(
+        Math.abs(afterTop - before.top),
+        Math.abs(afterBottom - before.bottom),
+        Math.abs(afterLeft - before.left),
+        Math.abs(afterRight - before.right)
+      );
+      if (moved > tolerance) {
+        // Revert both geometry and anchor. A v1 anchor is kept as-is (it is no
+        // worse than before), a stroke with no anchor stays unbound.
+        stroke.points = previousPoints;
+        stroke.textAnchor = previousAnchor || null;
+        continue;
+      }
+      changed = true;
+    }
+    return changed;
+  }
   scheduleDeletedTextHighlightPrune() {
+    // ★ Never delete the user's ink automatically. This used to remove a
+    // highlight when the text it covered was edited away, which silently
+    // rewrote the drawing file — the "my doodles disappear on their own"
+    // report. A stroke that loses its text now simply stays where it is; the
+    // user can delete it deliberately.
+    return;
+  }
+  scheduleDeletedTextHighlightPruneLegacy() {
     if (!this.noteFlowMarkdownAnnotationComplete || this.deletedTextHighlightPruneTimer !== null || !this.file) {
       return;
     }
@@ -21202,9 +22234,20 @@ var PreviewDrawingController = class {
       this.captureSelectionFrameSnapshot({ force: true });
       this.render();
     }
+    if (this.bindLegacyTextHighlights()) {
+      // Bound once, then the character anchors take over. Kept in memory only:
+      // writing the drawing file here would come back as an external change and
+      // restart this whole layout pass — the reload loop. It is persisted by the
+      // user's next real edit, and binding itself is idempotent.
+      this.invalidateStaticCache();
+    }
     if (this.restoreTextHighlightAnchors()) {
       this.invalidateStaticCache();
     }
+    // Blocks were just re-measured: re-seat free ink on its paragraph, and
+    // bind older drawings to one on this settled frame.
+    // In-memory only: see scheduleBlockAnchorBind for why this must not save.
+    // Free ink is absolute and is not touched here.
     this.restorePendingMarkdownIdentityWidths();
     const markdownConnectorIds = new Set((this.drawingData?.strokes || []).flatMap((stroke) => {
       const connector = normalizeConnector(stroke?.connector);
@@ -29881,6 +30924,173 @@ function dispatchMouseClickThroughOverlay(canvas, clientPoint) {
   target.dispatchEvent(new MouseEvent("click", { ...eventInit, buttons: 0 }));
   return true;
 }
+// ─── Text-watercolor binding ────────────────────────────────────────────────
+// A text highlight belongs to the characters it covers. Character offsets
+// survive reflow, font loading, image arrival and view switches; a pixel row
+// does not. Everything below therefore identifies a highlight by
+// (block id -> character range) and only falls back to the old pixel/line
+// heuristic for drawings made before this anchor existed.
+
+function blockTextRuns(root) {
+  const runs = [];
+  if (!root?.ownerDocument) {
+    return { runs, length: 0 };
+  }
+  const walker = root.ownerDocument.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+  let node = walker.nextNode();
+  let offset = 0;
+  while (node) {
+    const value = String(node.nodeValue || "");
+    if (value.length) {
+      runs.push({ node, start: offset, end: offset + value.length });
+      offset += value.length;
+    }
+    node = walker.nextNode();
+  }
+  return { runs, length: offset };
+}
+
+function blockTextOf(root) {
+  return blockTextRuns(root).runs.map((run) => String(run.node.nodeValue || "")).join("");
+}
+
+function blockOffsetOfPosition(root, node, offset) {
+  const { runs } = blockTextRuns(root);
+  for (const run of runs) {
+    if (run.node === node) {
+      return run.start + Math.max(0, Math.min(offset, run.end - run.start));
+    }
+  }
+  if (!root?.contains?.(node)) {
+    return null;
+  }
+  // An element boundary (e.g. a caret sitting between two <span>s): measure the
+  // text in front of it instead of guessing.
+  try {
+    const prefix = root.ownerDocument.createRange();
+    prefix.selectNodeContents(root);
+    prefix.setEnd(node, Math.max(0, offset));
+    return prefix.toString().length;
+  } catch (error) {
+    void error;
+    return null;
+  }
+}
+
+function blockCaretOffsetFromPoint(root, clientPoint) {
+  if (!root || !clientPoint) {
+    return null;
+  }
+  let range = null;
+  try {
+    range = rangeFromClientPoint(root, clientPoint);
+  } catch (error) {
+    void error;
+  }
+  if (!range || !root.contains?.(range.startContainer)) {
+    try {
+      range = nearestTextRangeFromPoint(root, clientPoint);
+    } catch (error) {
+      void error;
+      range = null;
+    }
+  }
+  if (!range || !root.contains?.(range.startContainer)) {
+    return null;
+  }
+  return blockOffsetOfPosition(root, range.startContainer, range.startOffset);
+}
+
+// Per-character client rects of a block, index-aligned with its text offsets.
+// Whitespace keeps a null slot so offsets never shift. This is what turns "ink
+// sits over these pixels" into "ink sits over these characters" without relying
+// on caret APIs, which happily answer 0 when they are unsure.
+function blockCharRects(root) {
+  if (!root?.ownerDocument) {
+    return { rects: [], text: "" };
+  }
+  const { runs } = blockTextRuns(root);
+  const rects = [];
+  let text = "";
+  const range = root.ownerDocument.createRange();
+  for (const run of runs) {
+    const value = String(run.node.nodeValue || "");
+    text += value;
+    for (let index = 0; index < value.length; index += 1) {
+      const char = value[index];
+      if (!char || !char.trim()) {
+        rects.push(null);
+        continue;
+      }
+      let first = null;
+      try {
+        range.setStart(run.node, index);
+        range.setEnd(run.node, index + 1);
+        first = Array.from(range.getClientRects()).filter(isUsableRect)[0] || null;
+      } catch (error) {
+        void error;
+        first = null;
+      }
+      rects.push(first);
+    }
+  }
+  return { rects, text };
+}
+
+// Which character of the block sits under this client point.
+function blockOffsetAtClientPoint(charRects, clientPoint) {
+  if (!Array.isArray(charRects) || !charRects.length || !clientPoint) {
+    return null;
+  }
+  const { x, y } = clientPoint;
+  let best = null;
+  let bestScore = Number.POSITIVE_INFINITY;
+  for (let index = 0; index < charRects.length; index += 1) {
+    const rect = charRects[index];
+    if (!rect) {
+      continue;
+    }
+    const pad = Math.max(2, rect.height * 0.35);
+    if (y < rect.top - pad || y > rect.bottom + pad) {
+      continue;
+    }
+    const horizontalGap = x < rect.left ? rect.left - x : x > rect.right ? x - rect.right : 0;
+    const score = horizontalGap + Math.abs(y - (rect.top + rect.height * 0.58)) * 0.25;
+    if (score < bestScore) {
+      bestScore = score;
+      best = index;
+    }
+  }
+  return best;
+}
+
+function blockLineRectsForOffsets(root, start, endExclusive) {
+  const { runs } = blockTextRuns(root);
+  if (!runs.length) {
+    return [];
+  }
+  const locate = (offset) => {
+    for (const run of runs) {
+      if (offset <= run.end) {
+        return { node: run.node, local: Math.max(0, Math.min(run.end - run.start, offset - run.start)) };
+      }
+    }
+    const last = runs[runs.length - 1];
+    return { node: last.node, local: last.end - last.start };
+  };
+  const from = locate(Math.max(0, start));
+  const to = locate(Math.max(start, endExclusive));
+  const range = root.ownerDocument.createRange();
+  try {
+    range.setStart(from.node, from.local);
+    range.setEnd(to.node, to.local);
+  } catch (error) {
+    void error;
+    return [];
+  }
+  return mergeLineRects(Array.from(range.getClientRects()).filter(isUsableRect));
+}
+
 function collectTextLineRectsBelowCanvas(canvas, root, ownerIds = null) {
   const document = canvas?.ownerDocument || activeDocument;
   const canvasRect = canvas?.getBoundingClientRect?.();
@@ -30034,7 +31244,65 @@ function collectTextLineRectsBelowCanvas(canvas, root, ownerIds = null) {
       rect.lineKey = `${Math.round(rect.top * 2)}:${Math.round(rect.bottom * 2)}`;
     });
   }
+  // Display math: one rect per math element, ordered as it appears in the note.
+  // Kept outside the text path because there are no characters to measure.
+  const mathElements = [];
+  for (const element of root.querySelectorAll?.(MARKDOWN_MATH_SELECTOR) || []) {
+    if (element.parentElement?.closest?.(MARKDOWN_MATH_SELECTOR)) {
+      continue; // keep only the outermost math container
+    }
+    if (element.closest?.(WEBVIEW_BLOCKED_EDIT_SELECTOR) || element.closest?.(NOTEDRAW_OWNED_MUTATION_SELECTOR)) {
+      continue;
+    }
+    const rect = element.getBoundingClientRect?.();
+    if (!rect || rect.width <= 1 || rect.height <= 1) {
+      continue;
+    }
+    if (rect.bottom < canvasRect.top - 48 || rect.top > canvasRect.bottom + 48
+      || rect.right < canvasRect.left - 180 || rect.left > canvasRect.right + 180) {
+      continue;
+    }
+    mathElements.push({ element, rect });
+  }
+  mathElements.sort((a, b) => a.rect.top - b.rect.top || a.rect.left - b.rect.left);
+  mathElements.forEach((entry, index) => {
+    const { element, rect } = entry;
+    const sourcePath = element.dataset.noteDrawSourcePath
+      || element.closest?.("[data-note-draw-source-path]")?.dataset?.noteDrawSourcePath
+      || "";
+    rects.push({
+      left: rect.left,
+      top: rect.top,
+      right: rect.right,
+      bottom: rect.bottom,
+      width: rect.width,
+      height: rect.height,
+      element,
+      sourcePath,
+      lineStart: parseInteger(element.dataset.noteDrawLineStart),
+      lineEnd: parseInteger(element.dataset.noteDrawLineEnd),
+      blockId: String(element.dataset.noteDrawMarkdownBlockId || ""),
+      ownerKey: `math:${index}`,
+      kind: "math",
+      mathIndex: index,
+      mathHint: mathElementText(element).slice(0, 240),
+      lineIndex: 0,
+      lineKey: `math:${index}`
+    });
+  });
   return rects.sort((left, right) => left.top - right.top || left.left - right.left);
+}
+function mathElementText(element) {
+  if (!element) {
+    return "";
+  }
+  const assistive = element.querySelector?.("mjx-assistive-mml, annotation[encoding=\"application/x-tex\"]");
+  const raw = assistive?.textContent
+    || element.getAttribute?.("data-math")
+    || element.querySelector?.("script[type=\"math/tex\"]")?.textContent
+    || element.textContent
+    || "";
+  return String(raw).replace(/\s+/g, " ").trim();
 }
 function domPathForElement(element, root) {
   if (!element || !root?.contains(element) || element === root) {
@@ -31141,6 +32409,7 @@ function normalizeStroke(stroke) {
     noteFlow,
     mindMapNode: normalizeMindMapNode(stroke?.mindMapNode),
     textAnchor: normalizeTextHighlightAnchor(stroke?.textAnchor),
+    blockAnchor: normalizeBlockAnchor(stroke?.blockAnchor),
     layout,
     points: points.map((point) => ({
       x: clamp(Number(point?.x), 0, 1),
@@ -31155,18 +32424,30 @@ function normalizeTextHighlightAnchor(value) {
   const lineStart = Number(value?.lineStart);
   const lineEnd = Number(value?.lineEnd);
   const u = Array.isArray(value?.u)
-    ? value.u.map((item) => clamp(Number(item), 0, 1)).filter(Number.isFinite)
+    ? value.u.map((item) => clamp(Number(item), -1.5, 2.5)).filter(Number.isFinite)
     : [];
-  if (!path || !Number.isFinite(lineStart) || !u.length) {
+  const charStart = Number(value?.charStart);
+  const charEnd = Number(value?.charEnd);
+  const chars = typeof value?.chars === "string" ? value.chars.slice(0, 240) : "";
+  // A character anchor is only usable with a real range and the words it
+  // covers. Degenerate 0..0 anchors (an earlier capture bug) would pin ink to
+  // the first character of the paragraph, so they are treated as absent.
+  const hasCharRange = Number.isFinite(charStart) && Number.isFinite(charEnd)
+    && charEnd > charStart && chars.length > 0;
+  const isMath = value?.kind === "math" && chars.length > 0;
+  const safeLineStart = Number.isFinite(lineStart) ? lineStart : 0;
+  if (!path || (!u.length && !hasCharRange && !isMath)) {
     return null;
   }
   return {
+    v: isMath ? 3 : hasCharRange ? 2 : 1,
+    kind: isMath ? "math" : "",
     mode: value?.mode === "detached" ? "detached" : "hard",
     ownerType: "markdown",
     ownerId: typeof value?.ownerId === "string" && value.ownerId ? value.ownerId : typeof value?.blockId === "string" ? value.blockId : "",
     path,
-    lineStart,
-    lineEnd: Number.isFinite(lineEnd) ? lineEnd : lineStart,
+    lineStart: safeLineStart,
+    lineEnd: Number.isFinite(lineEnd) ? lineEnd : safeLineStart,
     blockId: typeof value?.blockId === "string" ? value.blockId : "",
     textHint: typeof value?.textHint === "string" ? value.textHint.slice(0, 240) : "",
     baseline: clamp(Number(value?.baseline ?? 0.58), 0, 1),
@@ -31174,6 +32455,12 @@ function normalizeTextHighlightAnchor(value) {
       ? Math.round(Number(value.lineIndex))
       : null,
     lineKey: typeof value?.lineKey === "string" ? value.lineKey.slice(0, 80) : "",
+    // ★ v2: the exact characters this stroke covers. The words themselves are
+    // stored so a moved paragraph can be found again, and so a deleted sentence
+    // freezes the ink instead of letting it re-anchor to whatever is nearby.
+    charStart: hasCharRange ? Math.max(0, Math.round(charStart)) : null,
+    charEnd: hasCharRange ? Math.max(0, Math.round(charEnd)) : null,
+    chars: typeof value?.chars === "string" ? value.chars.slice(0, 240) : "",
     u
   };
 }

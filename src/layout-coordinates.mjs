@@ -137,6 +137,7 @@ export function normalizeResponsiveAnchor(anchor) {
     // Absolute document row of the point at capture time. Without it the only
     // fallback is a ratio of the document height, so ink moves whenever any
     // other element makes the note taller or shorter.
+    docX: Number.isFinite(Number(anchor.docX)) ? clamp(Number(anchor.docX), -100_000, 2_000_000) : null,
     docY: Number.isFinite(Number(anchor.docY)) ? clamp(Number(anchor.docY), -100_000, 2_000_000) : null,
     docWidth: Number.isFinite(Number(anchor.docWidth)) ? clamp(Number(anchor.docWidth), 1, 100_000) : null
   };
@@ -176,6 +177,10 @@ export function createResponsivePoint({
       line: normalizeLinePosition(linePosition),
       lineConfidence: normalizeLineConfidence(lineConfidence),
       offsetY: Number.isFinite(Number(lineOffsetY)) ? clamp(Number(lineOffsetY), -100_000, 100_000) : 0,
+      // Absolute document coordinates. These are the source of truth for where
+      // the ink is; x/y are only how that position is rendered on this canvas.
+      // Storing only ratios is what made the position depend on the window.
+      docX: clamp(finite(canvasX, 0), -100_000, 2_000_000),
       docY: clamp(finite(canvasY, 0), -100_000, 2_000_000),
       docWidth: normalizedFrame.width
     }
@@ -204,22 +209,41 @@ export function projectResponsivePoint(point, {
     contentLeft: frame?.left,
     contentWidth: frame?.width
   });
-  const anchoredY = allowLineAnchor !== false && anchor.line !== null && typeof lineToCanvasY === "function"
-    ? Number(lineToCanvasY(anchor.path, anchor.line))
-    : NaN;
-  const canvasX = normalizedFrame.left + anchor.x * normalizedFrame.width;
-  // Same content lane means the Markdown did not reflow: the note simply got
-  // taller or shorter (another element, a NoteFlow reservation, a view swap).
-  // Keep the ink on its absolute document row instead of scaling it. When the
-  // lane itself changed, the layout really did reflow, so the ratio is the only
-  // meaningful mapping left.
+  // ── Where the ink actually is ─────────────────────────────────────────────
+  // The absolute document coordinates are the authority. Ratios are only a
+  // fallback for drawings saved before they were recorded.
   const laneScale = Number.isFinite(anchor.docWidth) && anchor.docWidth > 0
     ? normalizedFrame.width / anchor.docWidth
     : NaN;
   const sameContentLane = Number.isFinite(laneScale) && laneScale >= 0.82 && laneScale <= 1.2;
-  const fallbackCanvasY = sameContentLane && Number.isFinite(anchor.docY)
-    ? clamp(anchor.docY, 0, height)
-    : anchor.y * height;
+  const hasAbsolute = Number.isFinite(anchor.docY);
+  const absoluteX = Number.isFinite(anchor.docX)
+    ? anchor.docX
+    : normalizedFrame.left + anchor.x * (Number.isFinite(anchor.docWidth) ? anchor.docWidth : normalizedFrame.width);
+
+  // ★ The window may change; the ink may not. The document getting taller or
+  // shorter (a view switch, a keyboard, another paragraph) only changes the
+  // normalisation denominator. When the content lane is unchanged the position
+  // is simply absolute, and nothing here may reinterpret it — this is the line
+  // that used to let a view switch move every stroke.
+  if (hasAbsolute && sameContentLane && allowLineAnchor === false) {
+    return {
+      ...point,
+      x: clamp(absoluteX / width, 0, 1),
+      y: clamp(anchor.docY / height, 0, 1),
+      anchor
+    };
+  }
+
+  const anchoredY = allowLineAnchor !== false && anchor.line !== null && typeof lineToCanvasY === "function"
+    ? Number(lineToCanvasY(anchor.path, anchor.line))
+    : NaN;
+  const canvasX = sameContentLane && Number.isFinite(anchor.docX)
+    ? anchor.docX
+    : normalizedFrame.left + anchor.x * normalizedFrame.width;
+  // A real lane change means the Markdown reflowed, so the absolute row no
+  // longer describes the same text: fall back to the ratio.
+  const fallbackCanvasY = sameContentLane && hasAbsolute ? clamp(anchor.docY, 0, height) : anchor.y * height;
   // Versions 3.1.38-3.1.39 serialized a missing line as 0. Reject implausible
   // line-zero jumps while preserving real anchors created near the first line.
   const firstLineIsPlausible = anchor.line === null || anchor.line >= 1 || anchor.y <= 0.15;

@@ -184,6 +184,7 @@ test("malformed anchors are normalized without escaping the supported lane", () 
     line: null,
     lineConfidence: null,
     offsetY: 0,
+    docX: null,
     docY: null,
     docWidth: null
   });

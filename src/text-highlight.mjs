@@ -77,6 +77,100 @@ export function pickTextHighlightLine(rectInputs, pointInputs, {
   return best?.rect || null;
 }
 
+// Merge per-character / per-node client rects into one rect per visual line,
+// ordered top→bottom then left→right. A highlight that wraps across lines must
+// be described by the real line boxes, never by a single stretched box.
+export function mergeLineRects(rectInputs, { toleranceRatio = 0.45 } = {}) {
+  const rects = (Array.isArray(rectInputs) ? rectInputs : []).map(normalizeRect).filter(Boolean);
+  const merged = [];
+  for (const rect of rects.sort((a, b) => a.top - b.top || a.left - b.left)) {
+    const tolerance = Math.max(2, Math.min(rect.height, 28) * finite(toleranceRatio, 0.45));
+    const bucket = merged.find((candidate) => Math.abs(candidate.top - rect.top) <= tolerance);
+    if (!bucket) {
+      merged.push({ ...rect });
+      continue;
+    }
+    bucket.left = Math.min(bucket.left, rect.left);
+    bucket.right = Math.max(bucket.right, rect.right);
+    bucket.top = Math.min(bucket.top, rect.top);
+    bucket.bottom = Math.max(bucket.bottom, rect.bottom);
+    bucket.width = bucket.right - bucket.left;
+    bucket.height = bucket.bottom - bucket.top;
+  }
+  return merged.sort((a, b) => a.top - b.top || a.left - b.left);
+}
+
+// Turn the line boxes a highlight covers into one polyline laid on the text
+// baseline. Single line = a straight band; wrapped text = one band per line,
+// joined at the line break so the ink never stretches over intermediate text.
+export function assembleHighlightPolyline(lineRectInputs, baseline = 0.58) {
+  const rects = mergeLineRects(lineRectInputs);
+  const points = [];
+  for (const rect of rects) {
+    const y = rect.top + rect.height * clampNumber(baseline, 0, 1);
+    if (!points.length) {
+      points.push({ x: rect.left, y }, { x: rect.right, y });
+      continue;
+    }
+    const previous = points[points.length - 1];
+    // Move down at the right edge, then walk back to the new line's left edge.
+    // A diagonal here would cut straight across the first characters.
+    points.push({ x: previous.x, y }, { x: rect.left, y });
+    points.push({ x: rect.right, y });
+  }
+  return points;
+}
+
+function clampNumber(value, min, max) {
+  const number = Number(value);
+  if (!Number.isFinite(number)) {
+    return min;
+  }
+  return Math.min(max, Math.max(min, number));
+}
+
+// Resample a polyline to a fixed point count by arc length, so a stored stroke
+// keeps its brush sampling while its geometry comes purely from the text.
+export function resamplePolyline(pointInputs, count) {
+  const points = (Array.isArray(pointInputs) ? pointInputs : [])
+    .map((point) => ({ x: finite(point?.x, NaN), y: finite(point?.y, NaN) }))
+    .filter((point) => Number.isFinite(point.x) && Number.isFinite(point.y));
+  const target = Math.max(2, Math.round(finite(count, 2)));
+  if (points.length === 0) {
+    return [];
+  }
+  if (points.length === 1) {
+    return Array.from({ length: target }, () => ({ ...points[0] }));
+  }
+  const lengths = [0];
+  for (let index = 1; index < points.length; index += 1) {
+    const dx = points[index].x - points[index - 1].x;
+    const dy = points[index].y - points[index - 1].y;
+    lengths.push(lengths[index - 1] + Math.hypot(dx, dy));
+  }
+  const total = lengths[lengths.length - 1];
+  if (!(total > 0)) {
+    return Array.from({ length: target }, () => ({ ...points[0] }));
+  }
+  const result = [];
+  let segment = 1;
+  for (let index = 0; index < target; index += 1) {
+    const distance = total * (index / (target - 1));
+    while (segment < lengths.length - 1 && lengths[segment] < distance) {
+      segment += 1;
+    }
+    const segmentStart = lengths[segment - 1];
+    const segmentEnd = lengths[segment];
+    const span = Math.max(1e-9, segmentEnd - segmentStart);
+    const ratio = clampNumber((distance - segmentStart) / span, 0, 1);
+    result.push({
+      x: points[segment - 1].x + (points[segment].x - points[segment - 1].x) * ratio,
+      y: points[segment - 1].y + (points[segment].y - points[segment - 1].y) * ratio
+    });
+  }
+  return result;
+}
+
 export function pickAnchoredTextHighlightLine(rectInputs, {
   lineIndex = null,
   preferredY = Number.NaN

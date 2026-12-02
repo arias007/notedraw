@@ -984,12 +984,20 @@ export function projectElementPoints(points, layoutInput, projectedBox, { canvas
   const uniformScale = Math.min(projectedWidth / sourceWidth, projectedHeight / sourceHeight);
   return (Array.isArray(points) ? points : []).map((point) => {
     const anchor = point?.anchor;
-    const sourceX = anchor && Number.isFinite(Number(anchor.x))
-      ? source.contentLeft + Number(anchor.x) * source.contentWidth
-      : clamp(finite(point?.x, 0), 0, 1) * source.surfaceWidth;
-    const sourceY = anchor && Number.isFinite(Number(anchor.y))
-      ? Number(anchor.y) * source.documentHeight
-      : clamp(finite(point?.y, 0), 0, 1) * source.documentHeight;
+    // ★ Absolute coordinates first. Deriving the source position from a ratio
+    // (`anchor.y * documentHeight`) is the same closed loop as everywhere else
+    // in this plugin: the ratio was itself produced by dividing by a height, so
+    // any change of that height moves the ink. docX/docY are measured values.
+    const sourceX = anchor && Number.isFinite(Number(anchor.docX))
+      ? Number(anchor.docX)
+      : anchor && Number.isFinite(Number(anchor.x))
+        ? source.contentLeft + Number(anchor.x) * source.contentWidth
+        : clamp(finite(point?.x, 0), 0, 1) * source.surfaceWidth;
+    const sourceY = anchor && Number.isFinite(Number(anchor.docY))
+      ? Number(anchor.docY)
+      : anchor && Number.isFinite(Number(anchor.y))
+        ? Number(anchor.y) * source.documentHeight
+        : clamp(finite(point?.y, 0), 0, 1) * source.documentHeight;
     const localX = (sourceX - layout.box.x) / layout.box.width;
     const localY = (sourceY - layout.box.y) / layout.box.height;
     const projectedLocalX = preserveAspectRatio

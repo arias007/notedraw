@@ -1,8 +1,5 @@
 # NoteDraw
 
-<!-- hire-line -->
-> **Need this adapted, extended, or built from scratch?** I wrote this plugin — [custom work available](https://github.com/arias007/arias007#hire-me). Working proof first, payment after.
-
 NoteDraw is a plugin for editing rendered note text and drawing directly on notes.
 
 It is built as a surface layer: the same drawing and text-edit logic works on Obsidian reading view, source view, embedded note previews, and supported webview surfaces.
@@ -370,7 +367,224 @@ The current package focuses on the local Obsidian plugin runtime. The API and DO
 
 ## Version
 
-Current version: `4.1.3`.
+Current version: `4.3.0`.
+
+### 4.3.0 — the drawing keeps still, and the data stops changing on its own
+
+The previous releases tried to track where ink should go. This one removes the
+things that were moving it and the things that were rewriting it.
+
+**Removed: the paragraph anchor.** It was a fourth mechanism writing positions,
+and it had its own loop (anchor → shift → new position → anchor), which is what
+made free scribbles drift after a reopen. Free ink is now absolute: one source of
+truth, no per-pass correction.
+
+**Removed: automatic deletion.** `scheduleDeletedTextHighlightPrune` used to
+delete a highlight when the text under it was edited away, which silently
+rewrote the drawing file — "my doodles disappear on their own". Ink that loses
+its text now stays exactly where it is, and only the user deletes it.
+
+**Added: a save guard.** Geometry may only reach the disk after a real user edit.
+Every commit stamps a geometry fingerprint, and a non-user write that would
+change it is refused, so a layout pass can never persist a re-projection.
+
+**Fixed: element projection read ratios.** `projectElementPoints` derived the
+source position from `anchor.y * documentHeight` — the same closed loop, in a
+second place. It now uses the measured `docX` / `docY`.
+
+Together with 4.2.2's idempotent capture and 4.2.1's monotone canvas height, the
+invariant is now: **projecting, re-capturing and reopening are all fixed points.**
+
+### 4.2.2 — the real reason a finished drawing drifts
+
+This one has been present since long before 4.2.0 and is the actual cause of
+"reopen the note and everything moves":
+
+```js
+captureResponsivePoint(point) {
+  const canvasY = point.y * this.canvasHeight();   // rendered value
+  return createResponsivePoint({ canvasY });        // writes it back as docY
+}
+```
+
+`point.y` is produced *by* the projection, from `docY` and the canvas height.
+Writing it back makes the position depend on how many layout passes have run:
+
+```
+docY → projection → point.y → recapture → docY → ...
+```
+
+Every reopen and every view switch runs several passes, so the ink crept a little
+each time until the strokes collapsed at the top of the note and overlapped.
+
+The round trip is now a fixed point in **three** places, because the same shape
+existed three times:
+
+| Where | What it used to do | Now |
+|---|---|---|
+| `captureResponsivePoint` | re-derived `docY` from the rendered `y` | keeps an existing absolute row untouched |
+| `captureElementLayoutForStroke` | re-derived the element box from its own projection | layout-driven passes keep the stored box |
+| `captureBlockAnchorsForIndexes` | re-derived the paragraph anchor every pass | an existing anchor is left alone |
+
+Only a **user edit** (draw, drag, resize, commit text) may rewrite geometry, and
+those call sites now say so explicitly with `userOperation: true`. A real content
+lane change still re-baselines, because the absolute row no longer describes the
+same text.
+
+`tests/capture-idempotent.test.mjs` pins it: the round trip, a reopen, and seven
+view switches in a row must all return the exact same document row.
+
+### 4.2.1 — the drawing no longer flickers in and out
+
+4.2.0 stored absolute coordinates but left a closed loop around them:
+
+```
+docY  →  canvas height  →  rendered y  →  docY
+```
+
+The canvas height was estimated from every stroke's layout box, and the absolute
+coordinate was written back from the rendered `y`. Each pass could change the
+numbers, so ink flipped in and out of the canvas window — "sometimes there,
+sometimes gone" — and drifted over time.
+
+Three changes break the loop:
+
+- **The canvas height never comes from the drawing data.** It is the DOM height,
+  extended by a monotone high-water mark so ink below the last paragraph still
+  has room. Monotone means it can only grow, so it cannot oscillate. The mark is
+  reset when the file changes.
+- **Absolute coordinates are only written from real measurements.** A DOM rect
+  may become the new truth; a rendered `y` may not. The ratio write-back
+  (`docY = point.y * canvasHeight`) is gone.
+- **Projection is idempotent.** Feeding a rendered point back in produces the
+  same output for any height — asserted across 1600/2400/3000/6000 px, so a
+  repeated layout pass cannot nudge the ink even by a pixel.
+
+Also: scaling in `preserveAbsoluteStrokePlacement` now skips points that already
+carry absolute coordinates, so a rotation cannot convert absolute → ratio →
+absolute and lose precision.
+
+### 4.2.0 — ink is stored in document coordinates
+
+Every bug in this area had one cause: a stroke point was stored as a **ratio**
+of the canvas height and the content lane width. Those two numbers are exactly
+what changes when you rotate, switch view, open the keyboard or split the pane,
+so the same stored value landed somewhere else and the drawing appeared to move
+or shrink. The anchors added in 4.1.x were compensations for a wrong model.
+
+Points now carry their **absolute document position** (`anchor.docX`,
+`anchor.docY`) and that position is the source of truth:
+
+- Same content lane → the ink is rendered at that absolute position, full stop.
+  A taller or shorter document, a view switch, the keyboard and a split pane
+  only change the normalisation denominator, so nothing moves. This is asserted
+  for every height and width in `tests/absolute-coordinates.test.mjs`.
+- Content lane really changed (the Markdown reflowed) → the ratio takes over,
+  because the absolute row no longer describes the same text.
+- Note text itself changed → the text / paragraph anchors reposition the ink,
+  then the new absolute position is written back. Anchors are now only a
+  *correction*, never the primary placement.
+- Strokes with an element layout keep using it, but its scale already follows
+  the content width only, so a taller document cannot resize them.
+
+Also in this release: an orientation flip (>1.6x aspect change) preserves
+absolute geometry and re-captures the basis once instead of projecting, and
+display math (`.math-block` / katex / MathJax) is bindable as its own content
+kind, matched by the formula text itself.
+
+### 4.1.7 — switching view keeps the ink in place
+
+Reading and source views mount a different surface with a different document
+height, so the same normalised `y` lands on a different absolute row. Anchored
+ink skipped projection entirely, so every view switch shifted it.
+
+- Anchored strokes now project through their **recorded document row** while
+  the content lane is unchanged, so a taller or shorter document cannot move
+  them. The anchor restore still refines the position from the DOM afterwards.
+- After a restore moves a stroke, its per-point document rows are refreshed.
+  Without that the next pass would map the ink back to the pre-restore row and
+  repeated switches would drift it.
+- A real lane-width change still reflows the row ratio, because that is a
+  genuine text reflow rather than the same text in a different window.
+
+### 4.1.6 — rotating the device no longer shrinks the drawing
+
+Rotating the screen is not a text reflow: the note got a different window, not
+different content. It used to run the normal projection path, which scaled every
+stroke by the old-to-new lane ratio, and anchored ink was scaled a second time —
+so the drawing came back visibly smaller and parts of it drifted off the canvas.
+
+- An orientation flip (aspect ratio change > 1.6x) now takes a dedicated path:
+  absolute geometry is preserved, projection is held for the settle window
+  (900 ms), and the anchor basis is re-captured once from the settled layout.
+  Split panes, sidebars and the keyboard are smaller aspect changes and keep the
+  normal projection path, because those really are lane changes.
+- Anchored ink is no longer rescaled by the resolver at all. Text and math
+  anchors recompute geometry from the DOM and the paragraph anchor translates to
+  an absolute target, so both self-correct; scaling as well applied the resize
+  twice.
+- Character anchors no longer require a source line number. Mobile reading view
+  often ships paragraphs without `data-line`, which silently downgraded every
+  highlight to the fragile layout path — the reason the strokes in a plain note
+  like this one had no text anchor at all.
+
+### 4.1.5 — formulas and indented text
+
+- **Display math can be highlighted.** `.math-block` / `.katex-display` /
+  `mjx-container[display]` render into SVG or MathML with no usable text nodes,
+  so the text scanner never saw them and the text watercolor refused to bind.
+  A formula is now its own line kind, anchored by **the formula text itself**
+  (assistive MathML / TeX annotation) and aimed at the middle of its box, not a
+  text baseline. If the formula is deleted the ink freezes rather than snapping
+  to a neighbouring line; math anchors rank as high as character anchors, so
+  layout projection stands down for them too.
+- **Ink over an indent no longer sinks inward.** The character ratio `u` was
+  clamped to `0..1`, so a stroke that started over a bullet, a quote bar or the
+  indent margin was squeezed back into the text box on every restore — the
+  "sinks into the recess" symptom around indented lines. The ratio now keeps
+  `-1.5..2.5` and the horizontal position is no longer clamped to the line when
+  snapping, so only the row follows the text.
+
+### 4.1.4 — ink belongs to the note, not to the pixel grid
+
+Everything drawn used to be placed by its pixel row and a horizontal ratio, so
+every reflow, image arriving, heading collapsing or view switch could slide it —
+and the moved position was then saved as the new truth, so drift accumulated.
+Two of the strokes here additionally had no anchor at all.
+
+**Anchor priority — exactly one mechanism owns a stroke, highest first:**
+
+| # | Anchor | Decides | Used for |
+|---|---|---|---|
+| 1 | text (characters) | which characters, then their boxes | text watercolor |
+| 2 | paragraph (+ line grid) | which paragraph, then which line | pen, shapes, text boxes |
+| 3 | element layout | width ratio only | everything not 1/2 |
+| 4 | absolute pixels | nothing else available | legacy unanchored ink |
+
+Layout projection stands down whenever an anchor of priority 1 or 2 exists, so
+two systems can never trade the same stroke back and forth.
+
+- A text watercolor stroke is bound to the **characters it covers**
+  (`textAnchor.charStart/charEnd` plus the words). Reflow, font loading, image
+  arrival, heading collapse, split panes, view switches and zoom leave it on its
+  words; deleting those words freezes it instead of re-attaching it elsewhere; a
+  split paragraph is found again by the words themselves.
+- Wrapped highlights are drawn as one band per visual line joined at the line
+  break, not one stretched band cutting across the second line.
+- Free ink records which paragraph it sits in plus where inside it, as a **line
+  offset** with the pixel ratio only as fallback. A paragraph that gains a
+  wrapped line keeps the ink on the same line; a real font change falls back to
+  the ratio.
+- Corrections are translation-only and hard-limited: a stale anchor can never
+  teleport a stroke, and anything under 0.75 px is ignored so ink never twitches.
+- Restoring never fights a gesture (drawing, dragging, resizing) and never moves
+  a stroke whose paragraph is scrolled out of view — it waits for the block to
+  be measured again.
+- Older drawings are bound once, on a settled frame, and persisted; the position
+  the user last saw becomes the reference.
+- An earlier capture in this same version could write a degenerate `0..0`
+  character range, which pinned ink to the first character of a paragraph. Such
+  anchors are now rejected on load, so they behave as "no character anchor".
 
 ### 4.1.3 — reported issues and a smaller, faster bundle
 
