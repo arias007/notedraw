@@ -367,7 +367,29 @@ The current package focuses on the local Obsidian plugin runtime. The API and DO
 
 ## Version
 
-Current version: `4.8.5`.
+Current version: `4.8.6`.
+
+### 4.8.6 — pass the community review
+
+The automated review failed 4.8.5 on two source-code errors, both introduced while
+freezing geometry in 4.8.0:
+
+- `Unexpected undescribed directive comment` — an `// eslint-disable-next-line`
+  without a description, and a `/* eslint-disable no-unreachable */` that had no
+  matching `eslint-enable`.
+
+Both are fixed by **deleting the dead code** they were silencing, which is the
+right fix anyway: the v1 line-match fallback and the old text-anchor pass are
+never reached since geometry was frozen, so they are gone rather than suppressed.
+
+Also removed the unused variables this work left behind: the write-guard trio
+(`GEOMETRY_WRITE_ALLOWED`, `GEOMETRY_WRITE_LOG`, `withGeometryWrite`), the
+`drawingPathHash` import, `blockCaretOffsetFromPoint`, `derived`,
+`previewVisible`, `markdownCandidateSelected` and `draggedClientBounds`.
+
+Only the two legitimate, described, correctly paired `eslint-disable` /
+`eslint-enable` directives for the TypeScript interop rules remain. The build
+still reproduces byte-for-byte.
 
 ### 4.8.5 — drawing uses the absolute row, not a ratio
 

@@ -17,7 +17,10 @@ test("automatic highlight restoration is frozen unconditionally", () => {
   const firstCondition = body.indexOf("if (");
   assert.ok(firstReturn > 0, "must return early");
   assert.ok(firstCondition < 0 || firstReturn < firstCondition + 200);
-  assert.match(body, /Frozen: a highlight keeps its stored geometry/);
+  assert.match(body, /Frozen since 4\.8\.0: a highlight keeps its stored geometry/);
+  // No lint-suppression directives may return: the community reviewer rejects
+  // undeclared ones, and dead code should be deleted rather than silenced.
+  assert.equal(/eslint-disable/.test(body), false);
 });
 
 test("the text-change flag comes from the source revision, not a layout pass", () => {

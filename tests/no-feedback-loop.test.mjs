@@ -53,14 +53,15 @@ test("a stroke keeps the same stored y across many heights", () => {
   assert.deepEqual(ys, [p.y, p.y, p.y, p.y, p.y]);
 });
 
-test("the denominator is derived from the data, not from the window", () => {
+test("the denominator never comes from the window", () => {
   const src = readFileSync(new URL("../src/notedraw-plugin.js", import.meta.url), "utf8");
   const at = src.indexOf("deriveCanvasDocumentHeight(width, extentFrame, domHeight) {");
-  assert.ok(at > 0, "the denominator must be derived from the data");
+  assert.ok(at > 0, "the denominator must live in one place");
   const body = src.slice(at, at + 1800);
-  // median(docY / y) is exactly the height the stored points were normalised with
-  assert.match(body, /ratios\.push\(docY \/ y\)/);
-  assert.match(body, /derived = ratios\[Math\.floor\(ratios\.length \/ 2\)\]/);
+  // 4.8.4: docY / y is not used either — the two fields can come from different
+  // sessions, so their ratio is not the height `y` was normalised against.
+  assert.match(body, /const persisted = Number\(this\.drawingData\?\.documentHeight\);/);
+  assert.equal(/derived = ratios/.test(body), false);
 });
 
 test("the denominator stays stable across passes", () => {

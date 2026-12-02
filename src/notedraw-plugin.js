@@ -85,7 +85,6 @@ import {
 } from "./selection-draw-gesture.mjs";
 import {
   drawingFileName,
-  drawingPathHash,
   drawingRecordBelongsToPath,
   legacyDrawingFileName
 } from "./drawing-file-identity.mjs";
@@ -223,21 +222,6 @@ var DRAWING_MIN_POINT_DISTANCE_PX = 0.55;
 var DRAWING_COMPACT_DISTANCE_PX = 1.1;
 var MAX_PEN_COUNT = 5;
 var MIN_BRUSH_WIDTH = 0.25;
-// ── Geometry write guard ─────────────────────────────────────────────────────
-// A stored coordinate is not an estimate. While this flag is false, any attempt
-// to rewrite a stroke's points from anything other than a user gesture is
-// logged with a stack and refused. Set by the drag/resize/commit paths.
-var GEOMETRY_WRITE_ALLOWED = false;
-var GEOMETRY_WRITE_LOG = [];
-function withGeometryWrite(reason, fn) {
-  const previous = GEOMETRY_WRITE_ALLOWED;
-  GEOMETRY_WRITE_ALLOWED = true;
-  try {
-    return fn();
-  } finally {
-    GEOMETRY_WRITE_ALLOWED = previous;
-  }
-}
 // Floor for the document height when a note has no ink yet. The canvas height is
 // the denominator of every stored y, so it must never collapse to a tiny value
 // (that would scale all existing ink off-screen).
@@ -4600,11 +4584,10 @@ var NoteDrawPlugin = class extends Plugin {
         continue;
       }
       const sourceEl = findSourceSurfaceForView(view);
-      const previewVisible = isMarkdownPreviewVisible(view, findRootPreviewForView(view));
       const sourceVisible = isMarkdownSourceVisible(view, sourceEl);
       // Mobile Obsidian can keep the preview tree laid out for one or more
       // frames while switching to the editor. The view mode is authoritative;
-      // waiting for previewVisible to become false leaves two controllers
+      // waiting for the preview tree to disappear leaves two controllers
       // competing for the shared zoom/tool state.
       const shouldMount = Boolean(sourceEl) && isSourceMode(view) && sourceVisible;
       const existing = this.sourceControllers.get(view);
@@ -12681,13 +12664,8 @@ var PreviewDrawingController = class {
         }
       }
     }
-    let derived = 0;
-    if (ratios.length >= 8) {
-      ratios.sort((a, b) => a - b);
-      derived = ratios[Math.floor(ratios.length / 2)];
-    } else if (maxDocY > 0) {
-      derived = maxDocY + 240;
-    }
+    // `ratios` is only used to decide whether the drawing carries usable
+    // document rows; the value itself is measured from the live canvas instead.
     // ★ 1st choice: the denominator stored in the drawing file. It is exported
     // with the data, so it is identical on every open, on every device, forever.
     const persisted = Number(this.drawingData?.documentHeight);
@@ -13055,7 +13033,6 @@ var PreviewDrawingController = class {
     const markdownSelectionRecord = markdownSelectionCandidate
       ? this.findMarkdownBlockRecordForElement(markdownSelectionCandidate)
       : null;
-    const markdownCandidateSelected = Boolean(markdownSelectionRecord && this.selectedMarkdownBlockIds.has(markdownSelectionRecord.id));
     let resizeHandle = noteFlowPenActive || !this.selectionFrameVisible() ? null : this.findSelectionHandleAt(point);
     const connectorEndpointHit = this.toolMode === TOOL_SELECT && !noteFlowPenActive
       ? this.findSelectedConnectorEndpointAt(point)
@@ -19584,18 +19561,10 @@ var PreviewDrawingController = class {
     // most of its points). Reopening, switching view, rotating and scrolling all
     // run this code, which is why the damage appeared after those actions.
     //
-    // So it only runs when the note text itself really changed — that is the one
-    // case where following the text is correct, and it is detected by the source
-    // revision/hash, not by a layout pass. Everything else leaves the geometry
-    // exactly as the user left it.
-    // Frozen: a highlight keeps its stored geometry. Following edited text was
-    // the source of the "finished drawing moves by itself" reports.
+    // Frozen since 4.8.0: a highlight keeps its stored geometry. Following
+    // edited text was the source of the "finished drawing moves by itself"
+    // reports, so this entry point is a deliberate no-op.
     return false;
-    // eslint-disable-next-line no-unreachable
-    if (this.textAnchorPassPending !== true || !this.textChangeAuthoritative) {
-      return false;
-    }
-    return this.restoreTextHighlightAnchorsForOwners(null);
   }
   syncDraggedTextHighlightAnchors() {
     const ownerIds = new Set(Array.from(this.dragMarkdownOriginalElements?.keys?.() || []));
@@ -19703,61 +19672,6 @@ var PreviewDrawingController = class {
       // result was strokes collapsing onto the left edge. Leave v1 ink exactly
       // where it is; the user can re-draw it deliberately.
       continue;
-      /* eslint-disable no-unreachable */
-      const ownerRects = lineRects.filter((rect) => anchor.ownerId && rect.blockId === anchor.ownerId);
-      const rangeRects = lineRects.filter((rect) => normalizeVaultPath(rect.sourcePath) === anchor?.path
-        && rect.lineStart === anchor.lineStart
-        && (rect.lineEnd === anchor.lineEnd || !Number.isFinite(anchor.lineEnd)));
-      const candidateRects = ownerRects.length ? ownerRects : rangeRects;
-      const anchorCanvasRect = this.canvas.getBoundingClientRect();
-      const anchorScaleY = anchorCanvasRect.height / Math.max(1, this.canvasRenderHeight);
-      const preferredY = stroke.points?.length
-        ? anchorCanvasRect.top + (this.pointToCanvas(stroke.points[Math.floor(stroke.points.length / 2)]).y - this.canvasWindowTop) * anchorScaleY
-        : Number.NaN;
-      const lineRect = pickAnchoredTextHighlightLine(candidateRects, {
-        lineIndex: anchor.lineIndex,
-        preferredY
-      })
-        || pickAnchoredTextHighlightLine(lineRects.filter((rect) => normalizeVaultPath(rect.sourcePath) === anchor?.path), {
-          lineIndex: anchor.lineIndex,
-          preferredY
-        });
-      if (!lineRect) {
-        continue;
-      }
-      const canvasRect = this.canvas.getBoundingClientRect();
-      const scaleX = canvasRect.width / Math.max(1, this.canvasWidth());
-      const scaleY = canvasRect.height / Math.max(1, this.canvasRenderHeight);
-      const nextPoints = stroke.points.map((point, index) => {
-        const uIndex = anchor.u.length > 1 && stroke.points.length > 1
-          ? Math.round(index / (stroke.points.length - 1) * (anchor.u.length - 1))
-          : 0;
-        const clientX = lineRect.left + (anchor.u[uIndex] ?? 0) * lineRect.width;
-        const clientY = lineRect.top + lineRect.height * anchor.baseline;
-        return {
-          ...point,
-          x: clamp((clientX - canvasRect.left) / Math.max(0.0001, scaleX) / this.canvasWidth(), 0, 1),
-          y: clamp(((clientY - canvasRect.top) / Math.max(0.0001, scaleY) + this.canvasWindowTop) / this.canvasHeight(), 0, 1)
-        };
-      });
-      // ★ The v1 (ratio-only) fallback is the fragile path: it re-derives the
-      // whole stroke from whichever line box it matched. Without a plausibility
-      // check a wrong match silently shrinks or slides the stroke — the "it
-      // collapsed to the left" report. Reuse the same guard as the v2 path.
-      if (!this.isHighlightGeometryPlausible(stroke, nextPoints.map((point) => {
-        const canvasPoint = this.pointToCanvas(point);
-        const canvasRect = this.canvas.getBoundingClientRect();
-        return {
-          x: canvasRect.left + canvasPoint.x * (canvasRect.width / Math.max(1, this.canvasWidth())),
-          y: canvasRect.top + (canvasPoint.y - this.canvasWindowTop) * (canvasRect.height / Math.max(1, this.canvasRenderHeight))
-        };
-      }), this.canvas.getBoundingClientRect())) {
-        continue;
-      }
-      if (!sameStrokePointPath(stroke.points, nextPoints)) {
-        stroke.points = nextPoints;
-        changed = true;
-      }
     }
     return changed;
   }
@@ -25090,7 +25004,6 @@ var PreviewDrawingController = class {
       return null;
     }
     const laneRect = geometry?.laneRect || targetRect;
-    const draggedClientBounds = this.draggedNoteFlowClientBounds();
     const draggedBounds = this.getStrokeIndexesBounds(this.draggedNoteFlowIndexes());
     const canvasRect = this.noteFlowCanvasRect();
     const draggedStrokeClientWidth = draggedBounds && canvasRect?.width > 1
@@ -31845,34 +31758,6 @@ function blockOffsetOfPosition(root, node, offset) {
   }
 }
 
-function blockCaretOffsetFromPoint(root, clientPoint) {
-  if (!root || !clientPoint) {
-    return null;
-  }
-  let range = null;
-  try {
-    range = rangeFromClientPoint(root, clientPoint);
-  } catch (error) {
-    void error;
-  }
-  if (!range || !root.contains?.(range.startContainer)) {
-    try {
-      range = nearestTextRangeFromPoint(root, clientPoint);
-    } catch (error) {
-      void error;
-      range = null;
-    }
-  }
-  if (!range || !root.contains?.(range.startContainer)) {
-    return null;
-  }
-  return blockOffsetOfPosition(root, range.startContainer, range.startOffset);
-}
-
-// Per-character client rects of a block, index-aligned with its text offsets.
-// Whitespace keeps a null slot so offsets never shift. This is what turns "ink
-// sits over these pixels" into "ink sits over these characters" without relying
-// on caret APIs, which happily answer 0 when they are unsure.
 function blockCharRects(root) {
   if (!root?.ownerDocument) {
     return { rects: [], text: "" };
