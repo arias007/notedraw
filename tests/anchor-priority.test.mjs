@@ -44,8 +44,12 @@ test("restoring never runs during a gesture", () => {
 
 test("offscreen blocks are skipped instead of clamped", () => {
   const start = src.indexOf("applyTextHighlightAnchorRects(stroke, lineRects) {");
-  const body = src.slice(start, start + 1600);
-  assert.match(body, /rect\.bottom >= canvasRect\.top - 4 && rect\.top <= canvasRect\.bottom \+ 4/);
+  const body = src.slice(start, start + 2200);
+  // Both axes: a horizontally off-screen box used to slip through and collapse
+  // the stroke onto x = 0.
+  assert.match(body, /rect\.bottom >= canvasRect\.top - 4/);
+  assert.match(body, /rect\.right >= canvasRect\.left - 4/);
+  assert.match(body, /rect\.left <= canvasRect\.right \+ 4/);
 
   const blockStart = src.indexOf("restoreBlockAnchors() {");
   const blockBody = src.slice(blockStart, blockStart + 2600);

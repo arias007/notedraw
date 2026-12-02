@@ -367,7 +367,305 @@ The current package focuses on the local Obsidian plugin runtime. The API and DO
 
 ## Version
 
-Current version: `4.3.0`.
+Current version: `4.8.5`.
+
+### 4.8.5 — drawing uses the absolute row, not a ratio
+
+"Both positions are wrong, the truth is in between" was the decisive report. It
+means there is no single correct denominator: measured on this vault,
+`docY / y` ranges from 4004 to 4324 across the 1815 points, i.e. the stored `y`
+values were normalised against different heights at different times. Whichever
+denominator is chosen, some strokes sit slightly high and others slightly low.
+
+- `pointToCanvas` now uses `docX` / `docY` directly when present. That is an
+  absolute document row — no denominator involved, so nothing can drift when the
+  window, the view or the loading order changes. Every draw call funnels through
+  this one function, so the whole rendering path switches at once.
+- `y * canvasHeight()` remains only for points with no absolute row.
+- This vault's drawing had `docY` systematically 157 px off from `y * 4524`
+  (range −327 … −17). The two coordinate systems now agree to 0.0005 px, so the
+  screen position is the same either way and future changes cannot pick a side.
+
+### 4.8.4 — the denominator is measured once, from the live canvas
+
+4.8.2 stamped `documentHeight` from `median(docY / y)`. On the real file that gave
+4072 while the canvas the ink had actually been drawn on was 4524 — an 11% error
+that would have introduced the very shift it was meant to remove. `docY` and `y`
+can be written by different versions, so their ratio is not the height `y` was
+normalised against.
+
+- The denominator is now taken from the **live canvas height** the first time a
+  drawing loads without one, and stored in the file from then on. That is exactly
+  the value the ink was already being rendered with, so the first frame after
+  this change looks identical to the last frame before it.
+- Nothing derives the denominator from `docY / y` any more.
+
+### 4.8.3 — the first frame is already correct
+
+Three residual symptoms, one cause: the render denominator was read from the DOM.
+
+- **Opening was slightly offset, then corrected.** Every point is drawn at
+  `y * canvasHeight()`, and with geometry frozen that height is the only thing
+  left that can move ink. It was read from the canvas element, which is still 0
+  or still settling on the first paint. `canvasHeight()` now returns the height
+  stored in the drawing, so the first frame uses the same value as the last.
+- **The denominator is established before the first paint.** On load, a drawing
+  without `documentHeight` gets it stamped from its own points
+  (`median(docY / y)`), so no frame is ever positioned with a temporary value.
+- **A view switch could briefly offset, then recover.** Same mechanism: the
+  transition frame read a settling height. With a stored denominator there is no
+  transient value to read.
+- **The occasional left collapse now repairs itself before painting.** Any path
+  outside the projection pipeline that damages points is detected in `render()`
+  against the last committed geometry, and the user's points are restored before
+  a single frame is drawn, instead of after.
+
+### 4.8.2 — the denominator travels with the drawing
+
+Ink shifted by a few lines on first open and when switching back to reading view.
+Geometry was frozen by then, so the only thing that could still move it was the
+height used to render it: `row = y * canvasHeight()`. That height was computed as
+`max(domHeight, derived, elementExtent)`, and the first and third of those differ
+by a few dozen pixels between sessions — exactly a few lines of drift.
+
+- The denominator is now **stored in the drawing file** (`documentHeight`) and
+  written on the first persist, so every open, every device and every view uses
+  the identical value.
+- When a drawing predates that field, it is **derived from the points**
+  (`median(docY / y)`) — a pure function of the data, with no window input and no
+  monotone lock, so it cannot vary between passes.
+- The window height is only used for drawings that have no document rows at all.
+
+### 4.8.1 — a damaged cache no longer survives a reload
+
+Why the collapse came back after every restart: `flushDrawingSave` wrote the new
+snapshot into `drawingStateCache` **before** asking `rejectWreckedDrawing` whether
+it was safe. The file on disk was protected, but the in-memory cache was not — so
+every later read (view switch, tab reopen, restart) served the damaged copy, and
+the intact file was never consulted again.
+
+- The reject check now runs **before** the cache is touched.
+- Loading compares the cached drawing with the file: if the cache lost more than
+  40% of its points or has most strokes collapsed at `x = 0`, the file is re-read
+  and the damaged cache discarded.
+
+### 4.8.0 — frozen geometry: nothing repositions ink any more
+
+Thirteen releases tried to keep ink aligned by recomputing positions during
+layout passes. Each one could destroy a finished drawing whenever a measurement
+came from a frame that was not representative, and the damage only showed up
+after the user switched view. This release removes the mechanism instead of
+patching it.
+
+**Points are written in exactly three situations: drawing, dragging, resizing.**
+Everything else is a no-op:
+
+- `initializeAndProjectResponsivePoints` returns immediately — no projection.
+- `restoreTextHighlightAnchors` returns immediately — ink does not follow edited
+  text on its own.
+- `migrateMissingDocX` is disabled; it had run after a pass set `x = 0` and turned
+  that into a permanent `docX = 0`.
+
+Two safety nets remain, both aimed at the file rather than the screen:
+
+- `rejectWreckedDrawing` now runs **unconditionally**. It used to bail out when no
+  geometry signature existed yet, which is precisely the first write after a
+  reload — the moment a mangled in-memory drawing would have been committed.
+- `looksDestroyedComparedToDisk` detects a memory drawing that lost most of its
+  points or collapsed onto `x = 0`, so the next load re-reads the file instead of
+  rendering the damage.
+
+The trade is explicit: ink no longer adapts to reflow. A drawing that stays where
+the user put it is worth more than one that tries to be clever.
+
+### 4.7.0 — the freeze guard finally matches the data
+
+The symptom was diagnostic: *some* strokes were correct and some collapsed, and
+after a view switch the two groups swapped.
+
+```
+99 strokes:  docY present on every point,  docX on none
+```
+
+Every drawing in this vault was recorded before `docX` existed. The freeze guard
+introduced in 4.5.x required **both** `docX` and `docY`, so it never matched a
+single stroke — nothing was ever frozen, and every pass kept re-deriving
+positions from a lane ratio. Whichever stroke happened to be processed on a good
+frame got a sane `docX` written and looked right; the rest collapsed. A view
+switch re-ran the pass and swapped the two groups.
+
+- `strokeHasAbsoluteGeometry` now keys on `docY` alone, as does the freeze branch
+  in `projectResponsivePoint` and in `captureResponsivePoint`.
+- `migrateMissingDocX()` records the missing column **once**, only on a frame that
+  is verified measurable and stable and never during a gesture, so legacy strokes
+  can be frozen from then on.
+
+### 4.6.0 — a hidden pane no longer computes geometry
+
+Measured on the device instead of guessed:
+
+```
+active: false
+domRect: { w: 0, h: 0 }        ← the pane the user switched away from
+samples: { x: 0, n: 2 }        ← every stroke: x collapsed, 14 samples → 2
+```
+
+Switching view leaves the previous controller alive, and it kept running geometry
+passes against a **zero-sized** surface. Every measurement returned 0, so each
+stroke was rewritten as `x = 0` with two samples, and the new view rendered that
+same in-memory data. That is why a view switch appeared to destroy the drawing
+while the file on disk stayed correct.
+
+- `hasMeasurableSurface()` reads the real `getBoundingClientRect()` of the canvas
+  and its host. Restoration and projection return immediately when it measures
+  zero.
+- A pass may no longer cut a stroke's sampling below half its points: that is not
+  refinement, it is destruction, and it is the fingerprint of a zero-sized
+  measurement.
+
+### 4.5.2 — a finished stroke is skipped, not projected
+
+Text watercolours carry an element layout, so they went through
+`projectElementPoints`, which rebuilds their position from the element box. After
+a view switch that box is measured while the pane is still settling, and the
+strokes were dragged to the left edge.
+
+The projection loop now skips any stroke whose points all carry an absolute
+position. There is exactly one exemption: NoteFlow ink, which really does live
+inside the Markdown flow and has to follow it. `captureResponsivePoint` no longer
+re-derives an existing absolute position either — that round trip through the
+canvas width was the other half of the same problem.
+
+So the contract is now literal: **a stored coordinate is not an estimate.**
+
+### 4.5.1 — a stored coordinate is final
+
+The note opened correctly for a second and then the ink slid to the left edge,
+because a later projection pass recomputed `x` from a **lane ratio** using a
+content frame that was measured a moment too early. The ratio had no way to know
+it was wrong, and every stroke was re-scaled toward the left.
+
+- If a point carries `docX` / `docY`, projection now returns them unchanged. A
+  ratio can only ever re-derive a position; it can never improve one.
+- The only exception is a **line anchor the caller explicitly asked for** and
+  that the line map can actually resolve — NoteFlow ink lives inside the Markdown
+  flow and genuinely needs it.
+- Horizontal drift is now guarded separately: an automatic pass that moves a
+  stroke more than **48 px** horizontally is rolled back, instead of sharing the
+  320 px budget that vertical corrections use.
+
+### 4.5.0 — the denominator is read from the data
+
+Every collapse in this series had one shape: the canvas height, which is the
+denominator of every stored `y`, was computed from something other than the
+drawing itself. The numbers were already in the file and I never looked at them:
+
+```
+docY / y  →  4004 … 4056 … 4072 … 4322   (median 4072, n = 1815 points)
+```
+
+Those points were normalised against a document height of **4072**. Rendering
+them with the DOM height (638) put every stroke at ~15% of its row, under the
+title. Rendering them with a high-water mark of 3850 was off by 200 px. Both are
+plainly visible in the data, and both are wrong for the same reason.
+
+The height is now derived from the points themselves —
+`median(docY / y)` over the drawing — with `maxDocY + padding` and the real DOM
+height as lower bounds, and a monotone floor so repeated passes cannot re-scale
+the ink. Verified against this vault: derived 4073, and a sample point at
+`docY = 555` renders at 542 (13 px, the data's own spread).
+
+### 4.4.1 — the stored position is the position
+
+A drawing opened correctly and then collapsed a moment later. Two lines were
+responsible, and both changed the **denominator** every stored `y` is divided by:
+
+- `height = Math.max(domHeight, highWater)` where the high-water mark came from
+  `maxDocY + 240`. On a 638 px document with ink down to row 3610 that turned the
+  canvas height into 3850; `y = docY / height` therefore shrank every stroke to
+  about 5% of its row — the whole drawing piled up under the title.
+- `projectResponsivePoint` recomputed `y` from `docY` on every pass, so the first
+  paint (correct) and the next pass (re-based) disagreed.
+
+Both are gone. The denominator is the real DOM height with at most an 80 px
+margin, and projection now returns the stored `x` / `y` unchanged when the
+content lane has not changed. A finished drawing is not recomputed at all.
+
+### 4.4.0 — a finished drawing is frozen
+
+Four releases in a row destroyed real drawings the same way: an automatic pass
+computed a position from a half-laid-out frame, the result was accepted, written
+back, and the ink collapsed onto the left edge (1815 points became 362, of which
+339 sat at `x = 0`). Reopening, switching view, rotating and scrolling all run
+those passes, so the damage appeared after ordinary actions.
+
+The fix is to stop that class of code from running at all.
+
+- **Automatic restoration is frozen.** `restoreTextHighlightAnchors` now returns
+  immediately unless the note's text really changed — detected from the stored
+  source revision/hash, not from a layout pass. Reopening, switching view,
+  rotating, scrolling and resizing move nothing.
+- **A wrecked snapshot cannot reach the disk.** Before writing, the snapshot is
+  compared with the last good one: if it lost more than half its points, or if
+  40%+ of its strokes collapsed onto the left edge, the write is refused and the
+  previous revision stays. The good baseline is recorded when the drawing loads.
+- This is deliberately a behaviour change: ink no longer follows edited text
+  automatically. That is the correct trade — a drawing that stays where the user
+  put it is worth more than one that tries to be clever and loses the data.
+
+### 4.3.3 — stop trusting frames, stop rewriting old ink
+
+4.3.2 destroyed a real drawing: it auto-upgraded width-only (v1) highlights and
+re-derived their geometry from a guessed line match, which collapsed strokes onto
+the left edge and dropped most of their points.
+
+- **v1 highlights are never re-derived.** A pixel ratio inside a line box is not
+  an identity. Those strokes now stay exactly where they are; only new strokes
+  record character anchors.
+- **Automatic v1 → v2 upgrading is removed.** It was the step that wrote the bad
+  geometry back.
+- **A width jump of more than a quarter is a bad frame.** Using it scaled every
+  stroke's x toward the left edge. The last good lane is retained instead, and
+  reset when the file changes.
+- **`clamp` never returns NaN.** `Math.min/max` propagated NaN, and the stroke
+  normaliser then filtered out every non-finite point — which is why a drawing
+  lost 1453 of its 1815 points in one pass.
+- **Characterless anchors get the strict geometric check**, not a free pass.
+
+### 4.3.2 — the ratio-only fallback is guarded too
+
+Most existing highlights are v1 anchors: a pixel ratio inside a line box, with no
+characters recorded. Their restore path re-derived the entire stroke from
+whichever line box it matched, and it did not run the plausibility check that the
+v2 path uses — so one wrong match shrank or slid the stroke, which is how a
+finished highlight ended up collapsed against the left edge.
+
+- The v1 fallback now passes through `isHighlightGeometryPlausible` as well, so a
+  match that would move the stroke more than four line heights vertically or
+  2.5 widths horizontally is refused and the ink is left alone.
+- Existing v1 anchors are upgraded to character anchors in memory on the first
+  settled pass (`bindLegacyTextHighlights`) and persisted by the next real edit,
+  so fewer strokes depend on the ratio path over time.
+
+### 4.3.1 — the user's geometry outranks every automatic pass
+
+A highlight collapsed onto the left edge because one measurement was accepted
+blindly: the off-screen check only looked at the vertical extent, so a line box
+that was horizontally outside the canvas produced a near-zero `docX` and the
+whole stroke was written onto `x = 0`.
+
+Three changes, in order of authority:
+
+- **The finished drawing is the reference.** Geometry is snapshotted when a
+  drawing loads and refreshed on every user commit. At the end of each projection
+  pass the result is compared against that snapshot; if any stroke moved further
+  than `max(320 px, 12% of the document height)` the computed result is thrown
+  away and the user's geometry is kept.
+- **A measurement must land near the ink.** `isHighlightGeometryPlausible`
+  compares the measured line box with the current one and refuses anything more
+  than four line heights away vertically, or 2.5 widths horizontally.
+- **Both axes on the off-screen test.** A target that is not fully inside the
+  canvas on either axis is not measured at all; the next settled pass places it.
 
 ### 4.3.0 — the drawing keeps still, and the data stops changing on its own
 

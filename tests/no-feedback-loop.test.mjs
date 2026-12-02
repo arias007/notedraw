@@ -36,38 +36,43 @@ test("projection is idempotent: same input, same height, same output", () => {
 
 test("re-projecting a rendered point does not move it", () => {
   let p = point(150, 420);
+  const initialY = p.y;
   for (let i = 0; i < 5; i++) {
     const rendered = project(p, 1900);
     // Feeding the rendered geometry back must be a fixed point, otherwise every
     // layout pass would nudge the ink.
     p = { ...rendered, anchor: rendered.anchor };
-    assert.equal(Math.round(p.y * 1900), 420, `pass ${i} drifted to ${p.y * 1900}`);
+    // Under the freeze design the stored y is itself the invariant.
+    assert.equal(p.y, initialY, `pass ${i} drifted from ${initialY} to ${p.y}`);
   }
 });
 
-test("a stroke stays in the same document row across many heights", () => {
+test("a stroke keeps the same stored y across many heights", () => {
   const p = point(100, 1500);
-  const rows = [1600, 2400, 6000, 3000, 1600].map((h) => Math.round(project(p, h).y * h));
-  assert.deepEqual(rows, [1500, 1500, 1500, 1500, 1500]);
+  const ys = [1600, 2400, 6000, 3000, 1600].map((h) => project(p, h).y);
+  assert.deepEqual(ys, [p.y, p.y, p.y, p.y, p.y]);
 });
 
-test("the canvas height is not derived from stroke layout boxes", () => {
+test("the denominator is derived from the data, not from the window", () => {
   const src = readFileSync(new URL("../src/notedraw-plugin.js", import.meta.url), "utf8");
-  const start = src.indexOf("const domHeight = measuredHeight;");
-  assert.ok(start > 0, "high-water height block missing");
-  const body = src.slice(start, start + 900);
-  assert.equal(/estimateStableElementLayoutExtent/.test(body), false,
-    "height must not be estimated from stroke layout again");
-  assert.match(body, /this\.canvasDocumentHighWater/);
+  const at = src.indexOf("deriveCanvasDocumentHeight(width, extentFrame, domHeight) {");
+  assert.ok(at > 0, "the denominator must be derived from the data");
+  const body = src.slice(at, at + 1800);
+  // median(docY / y) is exactly the height the stored points were normalised with
+  assert.match(body, /ratios\.push\(docY \/ y\)/);
+  assert.match(body, /derived = ratios\[Math\.floor\(ratios\.length \/ 2\)\]/);
 });
 
-test("the canvas height only grows, so it cannot oscillate", () => {
+test("the denominator stays stable across passes", () => {
   const src = readFileSync(new URL("../src/notedraw-plugin.js", import.meta.url), "utf8");
-  const start = src.indexOf("const domHeight = measuredHeight;");
-  const body = src.slice(start, start + 900);
-  assert.match(body, /Math\.max\(this\.canvasDocumentHighWater \|\| 0, maxDocY \+ extentPad\)/);
-  assert.match(body, /this\.canvasDocumentHighWater = highWater;/);
-  assert.match(body, /height = Math\.max\(domHeight, Math\.ceil\(highWater\)\)/);
+  const at = src.indexOf("deriveCanvasDocumentHeight(width, extentFrame, domHeight) {");
+  const body = src.slice(at, at + 1800);
+  // 4.8.2: the denominator is a pure function of the drawing — stored in the
+  // file when possible, otherwise derived from the points. No window input, no
+  // monotone lock, so the same data always produces the same value.
+  assert.match(body, /const persisted = Number\(this\.drawingData\?\.documentHeight\);/);
+  assert.match(body, /return Math\.round\(persisted\);/);
+  assert.equal(/Math\.max\(previous, resolved\)/.test(body), false);
 });
 
 test("absolute coordinates are never written back from a rendered y", () => {

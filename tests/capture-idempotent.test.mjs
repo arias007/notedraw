@@ -97,7 +97,8 @@ test("captureResponsivePoint keeps points that already have an absolute row", ()
   const start = src.indexOf("captureResponsivePoint(point, context = this.getResponsiveLayoutContext()) {");
   assert.ok(start > 0);
   const body = src.slice(start, start + 1800);
-  assert.match(body, /if \(Number\.isFinite\(existingDocY\) && laneUnchanged\) \{\s*return point;/);
+  // docY is enough: legacy points predate docX entirely.
+  assert.match(body, /if \(Number\.isFinite\(Number\(anchor\?\.docY\)\)\) \{\s*return point;/);
 });
 
 test("an element layout is not recaptured from its own projection", () => {

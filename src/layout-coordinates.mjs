@@ -215,6 +215,11 @@ export function projectResponsivePoint(point, {
   const laneScale = Number.isFinite(anchor.docWidth) && anchor.docWidth > 0
     ? normalizedFrame.width / anchor.docWidth
     : NaN;
+  // A measured lane that is wildly different from the recorded one is far more
+  // likely to be a bad frame than a real reflow. Treating it as "different lane"
+  // is what re-scaled every stroke's x toward the left edge a few seconds after
+  // the note opened.
+  const laneIsPlausible = Number.isFinite(laneScale) && laneScale >= 0.55 && laneScale <= 1.8;
   const sameContentLane = Number.isFinite(laneScale) && laneScale >= 0.82 && laneScale <= 1.2;
   const hasAbsolute = Number.isFinite(anchor.docY);
   const absoluteX = Number.isFinite(anchor.docX)
@@ -226,18 +231,42 @@ export function projectResponsivePoint(point, {
   // normalisation denominator. When the content lane is unchanged the position
   // is simply absolute, and nothing here may reinterpret it — this is the line
   // that used to let a view switch move every stroke.
-  if (hasAbsolute && sameContentLane && allowLineAnchor === false) {
+  // ★★★ Absolute coordinates win whenever the point has them. Only a lane that
+  // is implausible (a bad frame) or a stroke without any measurement may fall
+  // back to a ratio, and even then the stored x is used if the frame cannot be
+  // trusted. "Store what you draw, draw what you store."
+  // A line anchor is only worth honouring when the caller explicitly allows it
+  // AND the line map can actually resolve the line. NoteFlow ink lives inside
+  // the Markdown flow and needs this; everything else is frozen.
+  const lineAnchorY = allowLineAnchor !== false
+    && anchor.line !== null
+    && typeof lineToCanvasY === "function"
+    ? Number(lineToCanvasY(anchor.path, anchor.line))
+    : NaN;
+  // ★★★ Otherwise: the stored position is the answer. A ratio-based x/y can
+  // only re-derive a position that was already computed from some lane width or
+  // document height, and every bad frame therefore re-scales the ink — the
+  // "opens fine, then slides to the left" report.
+  // ★ docY is the authority; docX is optional (older drawings predate it).
+  // Requiring both meant this branch never matched, so every stroke kept being
+  // re-derived from a lane ratio — the cause of the leftward collapse.
+  if (!Number.isFinite(lineAnchorY) && Number.isFinite(anchor.docY)) {
+    // ★★★ Keep the stored y. It is the rendered position the user sees, and it
+    // was normalised against the canvas height that was in effect when it was
+    // written. Dividing docY by today's height re-bases every stroke onto a
+    // different denominator — which is how a whole drawing ended up squeezed
+    // into the top of the page ("opens fine, then collapses"). Do not recompute
+    // what the user already positioned; a genuine lane change is handled by the
+    // ratio branch below.
     return {
       ...point,
-      x: clamp(absoluteX / width, 0, 1),
-      y: clamp(anchor.docY / height, 0, 1),
+      x: clamp(Number.isFinite(Number(point?.x)) ? Number(point.x) : 0, 0, 1),
+      y: clamp(Number.isFinite(Number(point?.y)) ? Number(point.y) : 0, 0, 1),
       anchor
     };
   }
 
-  const anchoredY = allowLineAnchor !== false && anchor.line !== null && typeof lineToCanvasY === "function"
-    ? Number(lineToCanvasY(anchor.path, anchor.line))
-    : NaN;
+  const anchoredY = lineAnchorY;
   const canvasX = sameContentLane && Number.isFinite(anchor.docX)
     ? anchor.docX
     : normalizedFrame.left + anchor.x * normalizedFrame.width;

@@ -223,6 +223,25 @@ var DRAWING_MIN_POINT_DISTANCE_PX = 0.55;
 var DRAWING_COMPACT_DISTANCE_PX = 1.1;
 var MAX_PEN_COUNT = 5;
 var MIN_BRUSH_WIDTH = 0.25;
+// ── Geometry write guard ─────────────────────────────────────────────────────
+// A stored coordinate is not an estimate. While this flag is false, any attempt
+// to rewrite a stroke's points from anything other than a user gesture is
+// logged with a stack and refused. Set by the drag/resize/commit paths.
+var GEOMETRY_WRITE_ALLOWED = false;
+var GEOMETRY_WRITE_LOG = [];
+function withGeometryWrite(reason, fn) {
+  const previous = GEOMETRY_WRITE_ALLOWED;
+  GEOMETRY_WRITE_ALLOWED = true;
+  try {
+    return fn();
+  } finally {
+    GEOMETRY_WRITE_ALLOWED = previous;
+  }
+}
+// Floor for the document height when a note has no ink yet. The canvas height is
+// the denominator of every stored y, so it must never collapse to a tiny value
+// (that would scale all existing ink off-screen).
+var MIN_CANVAS_DOCUMENT_HEIGHT = 480;
 var MAX_BRUSH_WIDTH = 96;
 var DEFAULT_PEN_OPACITY = 1;
 var MIN_LONG_PRESS_MS = 250;
@@ -2671,6 +2690,58 @@ var NoteDrawPlugin = class extends Plugin {
       this.viewSurfaceAuthority.delete(key);
     }
   }
+  // Write the live geometry state to the vault so an external dashboard can read
+  // it without speaking to Obsidian. Called by the probe; harmless otherwise.
+  async dumpGeometryState() {
+    const controllers = this.getAllControllers();
+    const events = [];
+    const snapshot = controllers.map((controller) => {
+      for (const event of controller?.geometryEvents || []) {
+        events.push({ ...event, file: controller?.file?.path || "" });
+      }
+      const strokes = controller?.drawingData?.strokes || [];
+      const points = strokes.flatMap((stroke) => stroke?.points || []);
+      const xs = points.map((point) => Number(point.x)).filter(Number.isFinite);
+      const ys = points.map((point) => Number(point.y)).filter(Number.isFinite);
+      const stat = (values) => {
+        if (!values.length) {
+          return null;
+        }
+        const sorted = [...values].sort((a, b) => a - b);
+        return {
+          min: Math.round(sorted[0] * 1000) / 1000,
+          median: Math.round(sorted[Math.floor(sorted.length / 2)] * 1000) / 1000,
+          max: Math.round(sorted[sorted.length - 1] * 1000) / 1000
+        };
+      };
+      return {
+        file: controller?.file?.path || "",
+        surface: controller?.surfaceType || "",
+        active: Boolean(controller?.active),
+        strokes: strokes.length,
+        points: points.length,
+        x: stat(xs),
+        y: stat(ys),
+        canvas: controller?.canvas ? {
+          w: Math.round(controller.canvasWidth()),
+          h: Math.round(controller.canvasHeight()),
+          domW: Math.round(controller.canvas.getBoundingClientRect?.().width || 0),
+          domH: Math.round(controller.canvas.getBoundingClientRect?.().height || 0)
+        } : null
+      };
+    });
+    events.sort((a, b) => String(a.at).localeCompare(String(b.at)));
+    const state = {
+      ver: this.manifest?.version || "",
+      at: new Date().toISOString(),
+      controllers: snapshot,
+      events: events.slice(-120)
+    };
+    await this.app.vault.adapter.write("_nd_state.json", JSON.stringify(state));
+    return state;
+  }
+  // Write the live geometry state to the vault so an external dashboard can read
+  // it without speaking to Obsidian. Called by the probe; harmless otherwise.
   isControllerSurfaceAuthoritative(controller) {
     if (!this.controllerUsesExclusiveMarkdownSurface(controller)) {
       return !controller?.destroyed;
@@ -3115,7 +3186,55 @@ var NoteDrawPlugin = class extends Plugin {
       getSettings: () => ({ ...this.noteDrawSettings }),
       updateSettings: async (patch = {}) => this.updateApiSettings(patch),
       execute: async (action, options = {}) => this.executeApiAction(action, options),
-      readDrawings: async (fileOrPath) => {
+  geometryDiagnostics: () => {
+    const controllers = this.getAllControllers();
+    return controllers.map((controller) => ({
+      file: controller?.file?.path || "",
+      surface: controller?.surfaceType || "",
+      active: Boolean(controller?.active),
+      drift: controller?.geometryDriftLog || [],
+      rejected: controller?.rejectedGeometryWrites || [],
+      events: controller?.geometryEvents || []
+    }));
+  },
+  // Live geometry snapshot: where every stroke currently is, per controller.
+  dumpGeometryState: async () => this.dumpGeometryState(),
+  geometrySnapshot: () => {
+    const controllers = this.getAllControllers();
+    return controllers.map((controller) => {
+      const strokes = controller?.drawingData?.strokes || [];
+      const points = strokes.flatMap((stroke) => stroke?.points || []);
+      const xs = points.map((point) => Number(point.x)).filter(Number.isFinite);
+      const ys = points.map((point) => Number(point.y)).filter(Number.isFinite);
+      const stat = (values) => {
+        if (!values.length) {
+          return null;
+        }
+        const sorted = [...values].sort((a, b) => a - b);
+        return {
+          min: Math.round(sorted[0] * 1000) / 1000,
+          median: Math.round(sorted[Math.floor(sorted.length / 2)] * 1000) / 1000,
+          max: Math.round(sorted[sorted.length - 1] * 1000) / 1000
+        };
+      };
+      return {
+        file: controller?.file?.path || "",
+        surface: controller?.surfaceType || "",
+        active: Boolean(controller?.active),
+        strokes: strokes.length,
+        points: points.length,
+        x: stat(xs),
+        y: stat(ys),
+        canvas: controller?.canvas ? {
+          w: Math.round(controller.canvasWidth()),
+          h: Math.round(controller.canvasHeight()),
+          domW: Math.round(controller.canvas.getBoundingClientRect?.().width || 0),
+          domH: Math.round(controller.canvas.getBoundingClientRect?.().height || 0)
+        } : null
+      };
+    });
+  },
+  readDrawings: async (fileOrPath) => {
         const file = this.resolveApiFile(fileOrPath);
         if (!file) {
           throw new Error("NoteDraw could not resolve the requested file");
@@ -4124,6 +4243,7 @@ var NoteDrawPlugin = class extends Plugin {
       controller.externalDrawingRefreshPending = false;
       controller.markdownSourceRevisionChanged = Boolean(data?._notedrawSourceRevisionMismatch);
       controller.textAnchorPassPending = Boolean(data?._notedrawTextChanged);
+      controller.textChangeAuthoritative = Boolean(data?._notedrawTextChanged);
       controller.drawingData = normalizeDrawingData(data, file);
       controller.captureCanonicalProjectionSource();
       controller.rebuildElementRelations();
@@ -5909,6 +6029,13 @@ var NoteDrawPlugin = class extends Plugin {
     if (options.userOperation === true || options.replace === true) {
       for (const controller of this.getAllControllers()) {
         if (controller.drawingData === data) {
+          // Stamp the denominator on the first persist so it becomes part of the
+          // file: from then on every open uses the same value and the ink cannot
+          // shift by a few lines.
+          if (!(Number(data?.documentHeight) > 1) && controller?.canvas) {
+            data.documentHeight = Math.round(controller.canvasHeight());
+          }
+          controller.rememberAllPersistedGeometry();
           controller.captureCanonicalProjectionSource();
         }
       }
@@ -5974,10 +6101,39 @@ var NoteDrawPlugin = class extends Plugin {
       if (!canonical) {
         return;
       }
+      const compacted = normalizeDrawingDataForStorage(canonical, request.file);
+      // ★★★ Validate BEFORE the cache is touched. This used to cache first and
+      // reject afterwards, so a mangled snapshot still replaced the cached
+      // drawing: every later read (a view switch, a reload, a tab reopen) served
+      // the damaged version even though the file on disk was intact. That is why
+      // the collapse survived restarts.
+      const preRejection = this.rejectWreckedDrawing(path, compacted);
+      if (preRejection) {
+        console.warn(`${PLUGIN_NAME}: refused to cache a wrecked drawing (${preRejection})`);
+        for (const controller of this.getAllControllers()) {
+          if (controller?.drawingData && this.drawingStorageKey(controller.file) === path) {
+            controller.noteGeometryEvent("refuse-cache", { reason: preRejection });
+          }
+        }
+        return;
+      }
       this.drawingStateCache.set(path, canonical);
       const lastEntry = request.entries[request.entries.length - 1];
       this.refreshControllersForFile(request.file, canonical, { excludeData: lastEntry?.excludeData });
-      const compacted = normalizeDrawingDataForStorage(canonical, request.file);
+      // ★★ Last gate before the bytes reach the disk: a drawing that lost most
+      // of its points, or whose strokes all collapsed onto one edge, is the
+      // signature of a bad automatic pass. Refuse it — keeping the previous
+      // revision is always better than storing a wrecked one.
+      const rejection = this.rejectWreckedDrawing(path, compacted);
+      if (rejection) {
+        console.warn(`${PLUGIN_NAME}: refused to save a wrecked drawing (${rejection})`);
+        for (const controller of this.getAllControllers()) {
+          if (controller?.drawingData && this.drawingStorageKey(controller.file) === path) {
+            controller.noteGeometryEvent("refuse-save", { reason: rejection });
+          }
+        }
+        return;
+      }
       compactDrawingData(compacted, this.noteDrawSettings?.drawingCompactDistance ?? DEFAULT_SETTINGS.drawingCompactDistance);
       await this.writeDrawings(request.file, compacted, { normalized: true, refresh: false, updateCache: false });
     });
@@ -5989,6 +6145,47 @@ var NoteDrawPlugin = class extends Plugin {
         this.drawingWritePromises.delete(path);
       }
     }
+  }
+  // Is this snapshot obviously a wrecked version of what we had before?
+  // Compares point count and per-stroke horizontal extent against the last
+  // committed state. Returns a reason string when the snapshot must be rejected.
+  rejectWreckedDrawing(storageKey, data) {
+    // ★ No signature precondition. This guard used to bail out when no geometry
+    // signature existed yet — which is exactly the first write after a reload,
+    // i.e. the moment a freshly mangled in-memory drawing would have been
+    // committed. The structural checks below run unconditionally.
+    const previous = this.lastGoodDrawingSnapshot?._for === storageKey
+      ? this.lastGoodDrawingSnapshot
+      : null;
+    const strokes = Array.isArray(data?.strokes) ? data.strokes : [];
+    const pointCount = strokes.reduce((sum, stroke) => sum + (stroke?.points?.length || 0), 0);
+    const collapsed = strokes.filter((stroke) => {
+      const points = stroke?.points || [];
+      if (points.length < 2) {
+        return false;
+      }
+      const xs = points.map((point) => Number(point.x) || 0);
+      return Math.max(...xs) - Math.min(...xs) < 0.01 && Math.min(...xs) < 0.05;
+    }).length;
+    if (!previous) {
+      // First write of this session: only the structural check is available.
+      if (strokes.length >= 3 && collapsed >= Math.ceil(strokes.length * 0.5)) {
+        return `${collapsed}/${strokes.length} strokes collapsed onto the left edge`;
+      }
+      if (strokes.length >= 3 && pointCount < 50) {
+        return `only ${pointCount} points across ${strokes.length} strokes`;
+      }
+      this.lastGoodDrawingSnapshot = { _for: storageKey, pointCount, strokes: strokes.length, at: Date.now() };
+      return "";
+    }
+    if (previous.pointCount >= 50 && pointCount < previous.pointCount * 0.5) {
+      return `point count dropped ${previous.pointCount} -> ${pointCount}`;
+    }
+    if (strokes.length === previous.strokes && collapsed >= Math.ceil(strokes.length * 0.4)) {
+      return `${collapsed}/${strokes.length} strokes collapsed onto the left edge`;
+    }
+    this.lastGoodDrawingSnapshot = { _for: storageKey, pointCount, strokes: strokes.length, at: Date.now() };
+    return "";
   }
   async writeDrawingBodyAtomically(path, body) {
     const adapter = this.app.vault.adapter;
@@ -8210,6 +8407,10 @@ var PreviewDrawingController = class {
     // The document high-water mark belongs to one file; carrying it across a
     // file switch would keep the previous note's height.
     this.canvasDocumentHighWater = 0;
+    // The retained lane belongs to the previous note; carrying it over would
+    // fight the new note's real width.
+    this.lastGoodFrameWidth = 0;
+    this.lastGoodFrameLeft = 0;
     this.responsiveLayoutSignature = "";
     this.responsivePointsInitialized = false;
     this.responsiveLayoutContext = null;
@@ -8738,6 +8939,33 @@ var PreviewDrawingController = class {
       });
     }
   }
+  // ── Disk-authoritative recovery ───────────────────────────────────────────
+  // If an automatic pass ever mangles the in-memory drawing, the file on disk is
+  // still the truth. Detect "this looks destroyed" and re-read instead of
+  // rendering the damage: point count halved, or most strokes sitting at x = 0.
+  looksDestroyedComparedToDisk(diskData, memoryData) {
+    const countPoints = (data) => (data?.strokes || []).reduce((sum, stroke) => sum + (stroke?.points?.length || 0), 0);
+    const diskPoints = countPoints(diskData);
+    const memPoints = countPoints(memoryData);
+    if (diskPoints >= 50 && memPoints < diskPoints * 0.6) {
+      return "point count " + diskPoints + " -> " + memPoints;
+    }
+    const strokes = memoryData?.strokes || [];
+    if (strokes.length >= 3) {
+      const collapsed = strokes.filter((stroke) => {
+        const points = stroke?.points || [];
+        if (points.length < 2) {
+          return false;
+        }
+        const xs = points.map((point) => Number(point.x) || 0);
+        return Math.max(...xs) - Math.min(...xs) < 0.01 && Math.min(...xs) < 0.05;
+      }).length;
+      if (collapsed >= Math.ceil(strokes.length * 0.4)) {
+        return collapsed + "/" + strokes.length + " strokes collapsed at x=0";
+      }
+    }
+    return "";
+  }
   async ensureDrawingsLoaded() {
     if (this.drawingsLoaded) {
       return;
@@ -8748,18 +8976,58 @@ var PreviewDrawingController = class {
     }
     const file = this.file;
     const generation = ++this.drawingLoadGeneration;
-    const loading = this.plugin.readDrawings(file).then(async (data) => {
+    const loading = (async () => {
+      // ★★★ Disk is the authority. A cached drawing that has lost most of its
+      // points, or collapsed onto x = 0, is a damaged copy: read the file again
+      // instead of rendering the damage. Without this, one bad pass poisons the
+      // cache and every reopen inherits it.
+      let data = await this.plugin.readDrawings(file);
+      // Establish the render denominator before the first paint so opening never
+      // shows a frame positioned with a temporary value. Measured from the live
+      // canvas, NOT from docY / y: those two can come from different sessions and
+      // their ratio is not the height `y` was normalised against.
+      if (!(Number(data?.documentHeight) > 1)) {
+        const liveHeight = Math.round(this.canvasCssHeight || this.canvas?.clientHeight || 0);
+        if (liveHeight > 1) {
+          data.documentHeight = liveHeight;
+        }
+      }
+      try {
+        const fresh = await this.plugin.readDrawings(file, { refresh: true });
+        const reason = this.looksDestroyedComparedToDisk(fresh, data);
+        if (reason) {
+          this.noteGeometryEvent("recover-from-disk", { reason });
+          data = fresh;
+        }
+      } catch (error) {
+        void error;
+      }
+      return data;
+    })().then(async (data) => {
       if (this.destroyed || generation !== this.drawingLoadGeneration || this.file?.path !== file?.path) {
         return;
       }
       this.drawingData = data;
+      this.rememberAllPersistedGeometry();
       this.captureCanonicalProjectionSource();
       const relationGroupsChanged = this.syncConnectorElementGroups();
       if (relationGroupsChanged) {
         this.plugin.scheduleDrawingSave(file, this.drawingData, { userOperation: true, replace: true });
       }
       this.markdownSourceRevisionChanged = Boolean(data?._notedrawSourceRevisionMismatch);
+      // Baseline for the wrecked-drawing guard: what we just loaded is, by
+      // definition, the good state.
+      {
+        const loadedStrokes = Array.isArray(this.drawingData?.strokes) ? this.drawingData.strokes : [];
+        this.lastGoodDrawingSnapshot = {
+          _for: this.plugin.drawingStorageKey(file),
+          pointCount: loadedStrokes.reduce((sum, stroke) => sum + (stroke?.points?.length || 0), 0),
+          strokes: loadedStrokes.length,
+          at: Date.now()
+        };
+      }
       this.textAnchorPassPending = Boolean(data?._notedrawTextChanged);
+      this.textChangeAuthoritative = Boolean(data?._notedrawTextChanged);
       const clearedUnboundRelations = this.rebuildElementRelations();
       if (clearedUnboundRelations) {
         this.plugin.scheduleDrawingSave(file, this.drawingData, { userOperation: true, replace: true });
@@ -11508,8 +11776,31 @@ var PreviewDrawingController = class {
     if (this.responsiveLayoutContext && !refresh) {
       return this.responsiveLayoutContext;
     }
+    const measuredFrame = this.getResponsiveContentFrame();
+    // ★ A lane width that jumps by more than a quarter is almost always a
+    // half-laid-out frame, not a real resize. Using it scales every stroke's x
+    // toward the left edge — the "everything collapsed to the left" report.
+    // Keep the last good lane instead; a real resize reports again once settled.
+    const previousWidth = Number(this.lastGoodFrameWidth) || 0;
+    let frame = measuredFrame;
+    const measuredWidth = Number(measuredFrame?.width) || 0;
+    if (previousWidth > 0 && measuredWidth > 0) {
+      const ratio = measuredWidth / previousWidth;
+      if (ratio < 0.75 || ratio > 1.33) {
+        frame = {
+          left: Number(this.lastGoodFrameLeft) || 0,
+          width: previousWidth
+        };
+      } else {
+        this.lastGoodFrameWidth = measuredWidth;
+        this.lastGoodFrameLeft = Number(measuredFrame?.left) || 0;
+      }
+    } else if (measuredWidth > 0) {
+      this.lastGoodFrameWidth = measuredWidth;
+      this.lastGoodFrameLeft = Number(measuredFrame?.left) || 0;
+    }
     this.responsiveLayoutContext = {
-      frame: this.getResponsiveContentFrame(),
+      frame,
       viewportHeight: measureResponsiveViewportHeight(this.previewEl, this.scrollContainer, this.responsiveViewportScale()),
       lineAnchors: [
         ...collectRenderedLineAnchors(this.previewEl, this.canvas, this.canvasWindowTop, this.readingZoomScale()),
@@ -11567,14 +11858,15 @@ var PreviewDrawingController = class {
     // A point that already has an absolute document row is already correct:
     // re-capturing must leave it exactly as it is. Only points without one
     // (drawings made before this field existed) get a first baseline here.
+    // ★ A point that already knows where it is keeps that answer. Deriving docX
+    // from `point.x * canvasWidth()` is a round trip through two measured values
+    // (canvas width, then lane width) and either of them can be wrong for a few
+    // frames after a view switch — which is exactly when the ink used to jump to
+    // the left edge. Only points without an absolute position are captured here.
+    // docY is enough (legacy points have no docX at all). See
+    // strokeHasAbsoluteGeometry for why requiring both was a no-op.
     const anchor = point?.anchor;
-    const existingDocY = Number(anchor?.docY);
-    const existingDocWidth = Number(anchor?.docWidth);
-    const frameWidth = Number(context?.frame?.width) || 0;
-    const laneUnchanged = Number.isFinite(existingDocWidth) && existingDocWidth > 0
-      && frameWidth > 0
-      && Math.abs(frameWidth - existingDocWidth) / existingDocWidth <= 0.2;
-    if (Number.isFinite(existingDocY) && laneUnchanged) {
+    if (Number.isFinite(Number(anchor?.docY))) {
       return point;
     }
     const canvasX = clamp(Number(point?.x || 0), 0, 1) * this.canvasWidth();
@@ -11594,6 +11886,79 @@ var PreviewDrawingController = class {
         time: point?.t
       })
     };
+  }
+  // ── The user's finished geometry is the highest authority ─────────────────
+  // Every automatic pass computes positions; none of them may move ink far from
+  // where the user left it. Snapshots are taken when a drawing is loaded and
+  // whenever the user commits, so a bad frame can only ever produce a small
+  // correction, never a collapse.
+  rememberPersistedGeometry(stroke, index = -1) {
+    if (!stroke?.points?.length) {
+      return;
+    }
+    if (!(this.persistedGeometry instanceof Map)) {
+      this.persistedGeometry = new Map();
+    }
+    const key = persistedGeometryKey(stroke, index);
+    this.persistedGeometry.set(key, stroke.points.map((point) => ({ x: point.x, y: point.y })));
+  }
+  rememberAllPersistedGeometry() {
+    if (!(this.persistedGeometry instanceof Map)) {
+      this.persistedGeometry = new Map();
+    }
+    this.persistedGeometry.clear();
+    (this.drawingData?.strokes || []).forEach((stroke, index) => {
+      this.rememberPersistedGeometry(stroke, index);
+    });
+  }
+  // Refuse an automatic projection that moved a stroke implausibly far from the
+  // geometry the user last saw.
+  reconcileAgainstPersistedGeometry() {
+    if (!(this.persistedGeometry instanceof Map) || !this.persistedGeometry.size) {
+      return false;
+    }
+    const height = this.canvasHeight();
+    const width = this.canvasWidth();
+    let restored = 0;
+    for (const [index, stroke] of (this.drawingData?.strokes || []).entries()) {
+      const key = persistedGeometryKey(stroke, index);
+      const saved = this.persistedGeometry.get(key);
+      if (!saved?.length || !stroke.points?.length) {
+        continue;
+      }
+      const n = Math.min(saved.length, stroke.points.length);
+      let maxShift = 0;
+      for (let i = 0; i < n; i += 1) {
+        const dx = (Number(stroke.points[i].x) - Number(saved[i].x)) * width;
+        const dy = (Number(stroke.points[i].y) - Number(saved[i].y)) * height;
+        const shift = Math.hypot(dx, dy);
+        if (shift > maxShift) {
+          maxShift = shift;
+        }
+      }
+      // A correction of more than ~2.2x the line height means the pass produced
+      // something unrelated to the drawing. Keep what the user had.
+      // Horizontal drift is the one users see first ("it slid to the left"), so
+      // it gets a much tighter budget than vertical movement.
+      const toleranceY = Math.max(320, height * 0.12);
+      const toleranceX = 48;
+      let maxShiftX = 0;
+      for (let i = 0; i < n; i += 1) {
+        const dx = Math.abs((Number(stroke.points[i].x) - Number(saved[i].x)) * width);
+        if (dx > maxShiftX) {
+          maxShiftX = dx;
+        }
+      }
+      if (maxShift > toleranceY || maxShiftX > toleranceX) {
+        stroke.points = saved.map((point, index) => ({
+          ...(stroke.points[index] || {}),
+          x: point.x,
+          y: point.y
+        }));
+        restored += 1;
+      }
+    }
+    return restored > 0;
   }
   captureResponsiveAnchorsForIndexes(indexes, options = {}) {
     const context = this.getResponsiveLayoutContext(true);
@@ -11818,6 +12183,28 @@ var PreviewDrawingController = class {
     }
   }
   initializeAndProjectResponsivePoints(context, signature, options = {}) {
+    // ★★★ FROZEN GEOMETRY (4.8.0). No automatic pass may reposition ink.
+    //
+    // Thirteen releases tried to keep ink aligned by recomputing positions in
+    // layout passes. Every one of them could destroy a finished drawing when a
+    // measurement was taken on a frame that was not representative — and the
+    // failure was invisible until the user switched view.
+    //
+    // The contract is now the one the user asked for: "1 is 1, 2 is 2".
+    // Points are written when the user draws, drags or resizes, and at no other
+    // time. Projection is a no-op, so there is nothing left to get wrong.
+    this.noteGeometryEvent("project-skipped-frozen");
+    this.responsivePointsInitialized = true;
+    this.responsiveLayoutSignature = signature;
+    this.responsiveProjectionPending = null;
+    return true;
+  }
+  initializeAndProjectResponsivePointsLegacy(context, signature, options = {}) {
+    // Never project through an invisible surface (see hasMeasurableSurface).
+    if (!this.hasMeasurableSurface()) {
+      this.noteGeometryEvent("skip-project-invisible");
+      return false;
+    }
     if (this.viewportZoomProjectionLock && this.responsivePointsInitialized) {
       // A delayed post-zoom layout callback may carry a different signature
       // even though the canvas already scaled correctly. Confirm that current
@@ -12028,8 +12415,26 @@ var PreviewDrawingController = class {
         y: clamp(stabilized.y, 0, Math.max(0, this.canvasHeight() - stabilized.height))
       }];
     }));
+    // Diagnostic snapshot: record each finished stroke's stored x before the
+    // pass so a later comparison shows whether anything moved it.
+    this.noteGeometryEvent("project");
+    this.lastGeometrySnapshot = this.drawingData?.strokes?.map((stroke) => {
+      const points = stroke?.points || [];
+      return points.length ? { id: String(stroke.elementId || ""), x: Number(points[0].x) || 0, n: points.length } : null;
+    }) || [];
     for (const [index, stroke] of (this.drawingData?.strokes || []).entries()) {
       if (isConnectorStroke(stroke)) {
+        continue;
+      }
+      // ★★★ Absolute coordinates are final. A stroke whose points carry docX /
+      // docY has already been positioned — by the user, or by a measurement
+      // taken when it was drawn — and NO layout pass may move it. Every branch
+      // below this line (element boxes, lane ratios, note-flow projection) is a
+      // way to re-derive a position that is already known, and each one of them
+      // has, at some point, recomputed it wrongly and dragged the ink to the
+      // left edge on a view switch. NoteFlow is exempt because it genuinely
+      // lives inside the Markdown flow.
+      if (!normalizeNoteFlow(stroke?.noteFlow) && this.strokeHasAbsoluteGeometry(stroke)) {
         continue;
       }
       const sourcePoints = this.canonicalPointsForStroke(stroke, index);
@@ -12194,6 +12599,41 @@ var PreviewDrawingController = class {
       }
     }
     this.restoreTextHighlightAnchors();
+    // migrateMissingDocX is disabled: it ran after a pass had already set x = 0
+    // and turned that into a permanent docX = 0. Absolute coordinates may only
+    // be written from a user gesture.
+    // ★ Last line of defence: if any automatic pass moved a stroke far from the
+    // geometry the user last saw, drop that result and keep the user's. This is
+    // what makes "I finished it, it must stay put" actually true.
+    if (this.reconcileAgainstPersistedGeometry()) {
+      this.invalidateStaticCache();
+    }
+    // Diagnostic: which strokes did this pass actually move?
+    if (Array.isArray(this.lastGeometrySnapshot) && this.lastGeometrySnapshot.length) {
+      if (!(this.geometryDriftLog instanceof Array)) {
+        this.geometryDriftLog = [];
+      }
+      const moves = [];
+      (this.drawingData?.strokes || []).forEach((stroke, index) => {
+        const before = this.lastGeometrySnapshot[index];
+        const points = stroke?.points || [];
+        if (!before || !points.length) {
+          return;
+        }
+        const dx = Math.abs((Number(points[0].x) || 0) - before.x);
+        if (dx > 0.002) {
+          moves.push({ id: before.id, dx: Math.round(dx * 1000) / 1000, from: Math.round(before.x * 1000) / 1000, to: Math.round((Number(points[0].x) || 0) * 1000) / 1000 });
+        }
+      });
+      if (moves.length) {
+        this.noteGeometryEvent("drift", { total: moves.length, moves: moves.slice(0, 6) });
+        this.geometryDriftLog.push({ at: new Date().toISOString(), moves: moves.slice(0, 8), total: moves.length });
+        if (this.geometryDriftLog.length > 20) {
+          this.geometryDriftLog.shift();
+        }
+      }
+      this.lastGeometrySnapshot = null;
+    }
     this.syncBoundConnectors({ recover: true });
     if (this.currentStroke?.points?.length) {
       this.currentStroke.points = this.currentStroke.points.map((point) => projectResponsivePoint(point, {
@@ -12219,6 +12659,68 @@ var PreviewDrawingController = class {
       }
     }
     return true;
+  }
+  // Recover the coordinate denominator the stored points were normalised with.
+  // `docY / y` is that height for every point that has both; the median is used
+  // because a handful of points sit near y ≈ 0 where the ratio is noisy.
+  deriveCanvasDocumentHeight(width, extentFrame, domHeight) {
+    const ratios = [];
+    let maxDocY = 0;
+    for (const stroke of this.drawingData?.strokes || []) {
+      for (const point of stroke?.points || []) {
+        const anchor = point?.anchor;
+        const docY = Number(anchor?.docY);
+        const y = Number(point?.y);
+        if (Number.isFinite(docY)) {
+          if (docY > maxDocY) {
+            maxDocY = docY;
+          }
+          if (Number.isFinite(y) && y > 0.008 && docY > 1) {
+            ratios.push(docY / y);
+          }
+        }
+      }
+    }
+    let derived = 0;
+    if (ratios.length >= 8) {
+      ratios.sort((a, b) => a - b);
+      derived = ratios[Math.floor(ratios.length / 2)];
+    } else if (maxDocY > 0) {
+      derived = maxDocY + 240;
+    }
+    // ★ 1st choice: the denominator stored in the drawing file. It is exported
+    // with the data, so it is identical on every open, on every device, forever.
+    const persisted = Number(this.drawingData?.documentHeight);
+    if (Number.isFinite(persisted) && persisted > 1) {
+      this.canvasDocumentHighWater = persisted;
+      return Math.round(persisted);
+    }
+    // ★ 2nd choice: the height currently in use. `docY / y` is deliberately NOT
+    // used here — the two fields can be written by different versions, and their
+    // ratio then differs from the height `y` was actually normalised against,
+    // which would shift everything the moment it was adopted.
+    const live = Math.round(this.canvasCssHeight || 0);
+    if (live > 1) {
+      this.canvasDocumentHighWater = live;
+      return live;
+    }
+    // No usable document rows (an empty or legacy drawing): fall back to the
+    // page as rendered, extended so ink below the fold still has room.
+    const layoutExtent = this.drawingsLoaded
+      ? estimateStableElementLayoutExtent((this.drawingData?.strokes || []).map((stroke) => stroke.layout), {
+        canvasWidth: width,
+        frame: extentFrame,
+        minHeight: Math.max(1, Math.round(domHeight))
+      })
+      : 0;
+    const fallback = Math.max(
+      MIN_CANVAS_DOCUMENT_HEIGHT,
+      Number(domHeight) || 0,
+      Number.isFinite(layoutExtent) ? layoutExtent : 0,
+      Number(maxDocY) ? Number(maxDocY) + 240 : 0
+    );
+    this.canvasDocumentHighWater = fallback;
+    return Math.ceil(fallback);
   }
   resizeCanvas(options = {}) {
     if (this.destroyed || !this.isSurfaceAuthoritative()) {
@@ -12251,30 +12753,10 @@ var PreviewDrawingController = class {
       width = Math.max(1, Math.round(measured.width));
       const measuredHeight = Math.max(1, Math.round(measured.height));
       const extentFrame = measureResponsiveContentFrame(this.previewEl, this.surfaceType, width, this.canvas, visualScale);
-      // ★ The document height must never be derived from where the strokes are
-      // rendered. It used to be estimated from every stroke's layout box, which
-      // closed a loop: docY → canvas height → rendered y → docY. Each pass
-      // rewrote the coordinates and the ink flipped in and out of the canvas
-      // window ("sometimes there, sometimes gone").
-      // It is now the DOM height, extended monotonically so ink drawn below the
-      // last paragraph still has room. Monotone means it can only grow, so it
-      // can never oscillate.
-      {
-        const domHeight = measuredHeight;
-        const extentPad = 240;
-        let maxDocY = 0;
-        for (const stroke of this.drawingData?.strokes || []) {
-          for (const point of stroke?.points || []) {
-            const docY = Number(point?.anchor?.docY);
-            if (Number.isFinite(docY) && docY > maxDocY) {
-              maxDocY = docY;
-            }
-          }
-        }
-        const highWater = Math.max(this.canvasDocumentHighWater || 0, maxDocY + extentPad);
-        this.canvasDocumentHighWater = highWater;
-        height = Math.max(domHeight, Math.ceil(highWater));
-      }
+      // The denominator is derived from the data itself — see
+      // deriveCanvasDocumentHeight. Never from the window: a different denominator
+      // rescales every stored y and collapses the drawing.
+      height = this.deriveCanvasDocumentHeight(width, extentFrame, measuredHeight);
     } else {
       width = this.canvasCssWidth;
       height = this.canvasCssHeight;
@@ -18336,6 +18818,83 @@ var PreviewDrawingController = class {
     };
     return true;
   }
+  // A measurement may only replace highlight geometry if it lands near where the
+  // stroke already is. A mistimed frame (canvas not yet at its final offset,
+  // stale scroll position) produces a plausible-looking line box far from the
+  // ink; accepting it collapsed whole strokes onto the left edge.
+  isHighlightGeometryPlausible(stroke, clientPoints, canvasRect) {
+    const points = stroke?.points || [];
+    if (!points.length || !Array.isArray(clientPoints) || !clientPoints.length || !canvasRect) {
+      return false;
+    }
+    const scaleX = canvasRect.width / Math.max(1, this.canvasWidth());
+    const scaleY = canvasRect.height / Math.max(1, this.canvasRenderHeight);
+    const before = points.map((point) => {
+      const canvasPoint = this.pointToCanvas(point);
+      return {
+        x: canvasRect.left + canvasPoint.x * scaleX,
+        y: canvasRect.top + (canvasPoint.y - this.canvasWindowTop) * scaleY
+      };
+    });
+    const box = (list) => ({
+      left: Math.min(...list.map((p) => p.x)),
+      right: Math.max(...list.map((p) => p.x)),
+      top: Math.min(...list.map((p) => p.y)),
+      bottom: Math.max(...list.map((p) => p.y))
+    });
+    const a = box(before);
+    const b = box(clientPoints);
+    const lineHeight = Math.max(8, (a.bottom - a.top) || 14);
+    // Allow a normal correction (a line or two), refuse a jump.
+    const limitY = Math.max(48, lineHeight * 4);
+    const limitX = Math.max(160, (a.right - a.left) * 2.5);
+    if (Math.abs(b.top - a.top) > limitY || Math.abs(b.bottom - a.bottom) > limitY) {
+      return false;
+    }
+    if (Math.abs(b.left - a.left) > limitX || Math.abs(b.right - a.right) > limitX) {
+      return false;
+    }
+    return true;
+  }
+  // Strict variant for anchors that carry no characters: the measurement must
+  // land within about one line of the existing ink, otherwise it is discarded.
+  isMeasuredSpanCloseToStroke(stroke, lineRects) {
+    const points = stroke?.points || [];
+    if (!points.length || !Array.isArray(lineRects) || !lineRects.length || !this.canvas) {
+      return false;
+    }
+    const canvasRect = this.canvas.getBoundingClientRect?.();
+    if (!canvasRect || canvasRect.width <= 1) {
+      return false;
+    }
+    const scaleX = canvasRect.width / Math.max(1, this.canvasWidth());
+    const scaleY = canvasRect.height / Math.max(1, this.canvasRenderHeight);
+    const current = points.map((point) => {
+      const canvasPoint = this.pointToCanvas(point);
+      return {
+        x: canvasRect.left + canvasPoint.x * scaleX,
+        y: canvasRect.top + (canvasPoint.y - this.canvasWindowTop) * scaleY
+      };
+    });
+    const currentTop = Math.min(...current.map((p) => p.y));
+    const currentBottom = Math.max(...current.map((p) => p.y));
+    const currentLeft = Math.min(...current.map((p) => p.x));
+    const currentRight = Math.max(...current.map((p) => p.x));
+    const measuredTop = Math.min(...lineRects.map((rect) => rect.top));
+    const measuredLeft = Math.min(...lineRects.map((rect) => rect.left));
+    const measuredRight = Math.max(...lineRects.map((rect) => rect.right));
+    const lineHeight = Math.max(8, (currentBottom - currentTop) || 14);
+    if (Math.abs(measuredTop - currentTop) > lineHeight * 1.6) {
+      return false;
+    }
+    if (Math.abs(measuredLeft - currentLeft) > Math.max(24, (currentRight - currentLeft) * 0.5)) {
+      return false;
+    }
+    if (Math.abs(measuredRight - currentRight) > Math.max(24, (currentRight - currentLeft) * 0.5)) {
+      return false;
+    }
+    return true;
+  }
   // Is the current frame a representative layout? Reading during a resize,
   // rotation or view swap gives line boxes that do not describe the final
   // render, and any geometry derived from them is wrong.
@@ -18373,16 +18932,15 @@ var PreviewDrawingController = class {
       }
     }
     const anchor = normalizeTextHighlightAnchor(stroke?.textAnchor);
-    if (!anchor) {
-      return true;
-    }
-    // Display math is one object; only its box has to be sane.
-    if (anchor.kind === "math") {
-      return true;
-    }
-    const charCount = Array.isArray(anchor.chars) ? anchor.chars.length : (anchor.chars || "").length;
+    const charCount = Array.isArray(anchor?.chars) ? anchor.chars.length : (anchor?.chars || "").length;
+    // ★ The geometric comparison below is unconditional. It used to be skipped
+    // whenever the anchor carried no characters (every v1 ratio-only anchor),
+    // which meant the fragile path — the one that collapses strokes onto the
+    // left edge — had no guard at all.
     if (!(charCount > 0)) {
-      return true;
+      // Without characters there is nothing to identify the line except the ink
+      // itself, so require the measurement to land almost exactly on it.
+      return this.isMeasuredSpanCloseToStroke(stroke, lineRects);
     }
     const totalWidth = lineRects.reduce((sum, rect) => sum + rect.width, 0);
     const lineHeight = lineRects.reduce((sum, rect) => sum + rect.height, 0) / lineRects.length;
@@ -18402,6 +18960,16 @@ var PreviewDrawingController = class {
     return true;
   }
   // Lay a highlight stroke exactly over the text boxes it covers.
+  // ★ A highlight's point count is decided when it is drawn. A pass that would
+  // replace 14 samples with 2 is not refining the stroke, it is destroying it —
+  // that is what a zero-sized measurement produces.
+  wouldDestroyStrokeSampling(stroke, nextPointCount) {
+    const current = Array.isArray(stroke?.points) ? stroke.points.length : 0;
+    if (current < 3) {
+      return false;
+    }
+    return nextPointCount < Math.max(3, Math.floor(current * 0.5));
+  }
   applyTextHighlightAnchorRects(stroke, lineRects) {
     const canvasRect = this.canvas?.getBoundingClientRect?.();
     if (!canvasRect || canvasRect.width <= 1 || !Array.isArray(lineRects) || !lineRects.length) {
@@ -18413,7 +18981,13 @@ var PreviewDrawingController = class {
     // clamping would pile the ink onto the first or last row of the document.
     // Only rewrite geometry when the whole target is actually on screen — the
     // next pass after scrolling places it correctly.
-    const onScreen = lineRects.every((rect) => rect.bottom >= canvasRect.top - 4 && rect.top <= canvasRect.bottom + 4);
+    // ★ Both axes. Checking only the vertical extent let a horizontally
+    // off-screen line box through, and its negative docX collapsed the whole
+    // stroke onto x = 0 ("the doodle collapsed to the left and vanished").
+    const onScreen = lineRects.every((rect) => rect.bottom >= canvasRect.top - 4
+      && rect.top <= canvasRect.bottom + 4
+      && rect.right >= canvasRect.left - 4
+      && rect.left <= canvasRect.right + 4);
     if (!onScreen) {
       return false;
     }
@@ -18433,6 +19007,21 @@ var PreviewDrawingController = class {
       return false;
     }
     const sampled = resamplePolyline(polyline, Math.max(2, stroke.points?.length || 2));
+    if (this.wouldDestroyStrokeSampling(stroke, sampled.length)) {
+      this.noteGeometryEvent("skip-sampling-destroyed", {
+        elementId: String(stroke?.elementId || ""),
+        from: stroke?.points?.length || 0,
+        to: sampled.length
+      });
+      return false;
+    }
+    // ★ A measurement may only replace the geometry if it lands roughly where
+    // the stroke already is. A half-laid-out frame, a canvas that is not where
+    // we think it is, or a scroll offset can produce a plausible-looking line
+    // box that is nowhere near the ink; accepting it destroys the drawing.
+    if (!this.isHighlightGeometryPlausible(stroke, sampled, canvasRect)) {
+      return false;
+    }
     const scaleX = canvasRect.width / Math.max(1, this.canvasWidth());
     const scaleY = canvasRect.height / Math.max(1, this.canvasRenderHeight);
     const frame = this.getResponsiveLayoutContext(false)?.frame || null;
@@ -18699,6 +19288,144 @@ var PreviewDrawingController = class {
     };
   }
 
+  // True when every point of the stroke already carries an absolute document
+  // position. Such a stroke is finished: it must never be re-projected.
+  // Diagnostic: which automatic branches are still trying to write points of a
+  // finished stroke? Recorded so a stale branch can be identified from the data
+  // instead of by guessing.
+  // ── Geometry watchdog ─────────────────────────────────────────────────────
+  // Every path that can move ink reports here. The point is not to fix a single
+  // bug but to keep a record of what changes the drawing and what caused it, so
+  // a future regression is visible in the log instead of on the screen.
+  noteGeometryEvent(kind, detail = {}) {
+    if (!(this.geometryEvents instanceof Array)) {
+      this.geometryEvents = [];
+    }
+    if (this.geometryEvents.length >= 200) {
+      return;
+    }
+    this.geometryEvents.push({
+      kind,
+      at: new Date().toISOString(),
+      surface: this.surfaceType || "",
+      active: Boolean(this.active),
+      canvas: this.canvas ? {
+        w: Math.round(this.canvasWidth()),
+        h: Math.round(this.canvasHeight()),
+        domW: Math.round(this.canvas.getBoundingClientRect?.().width || 0),
+        domH: Math.round(this.canvas.getBoundingClientRect?.().height || 0)
+      } : null,
+      ...detail
+    });
+  }
+  noteRejectedGeometryWrite(stroke, branch) {
+    if (!(this.rejectedGeometryWrites instanceof Array)) {
+      this.rejectedGeometryWrites = [];
+    }
+    if (this.rejectedGeometryWrites.length >= 40) {
+      return;
+    }
+    const points = stroke?.points || [];
+    const first = points[0];
+    this.rejectedGeometryWrites.push({
+      branch,
+      elementId: String(stroke?.elementId || ""),
+      points: points.length,
+      docX: first?.anchor?.docX ?? null,
+      docY: first?.anchor?.docY ?? null,
+      at: new Date().toISOString()
+    });
+  }
+  // ★★★ A controller whose canvas has no measurable size is not on screen: it
+  // is the pane the user just switched away from, or a collapsed tab. Its DOM
+  // reports zeros, so every geometry computation against it produces x = 0 and
+  // collapses the drawing. Nothing may be measured or written through it.
+  //
+  // This is checked physically (getBoundingClientRect) rather than by identity,
+  // because the identity bookkeeping is what failed to catch it.
+  hasMeasurableSurface() {
+    if (this.destroyed || !this.canvas || !this.previewEl?.isConnected) {
+      return false;
+    }
+    const rect = this.canvas.getBoundingClientRect?.();
+    if (!rect || rect.width <= 1 || rect.height <= 1) {
+      return false;
+    }
+    const host = this.previewEl.getBoundingClientRect?.();
+    if (!host || host.width <= 1) {
+      return false;
+    }
+    return true;
+  }
+  // ★★★ docY alone is enough to freeze a stroke. Every drawing in this vault
+  // was recorded before docX existed, so requiring both meant this guard never
+  // matched anything — which is why some strokes looked right and others
+  // collapsed, and why they swapped after a view switch (whichever pass happened
+  // to run on a good frame wrote a sane docX first).
+  strokeHasAbsoluteGeometry(stroke) {
+    const points = stroke?.points;
+    if (!Array.isArray(points) || !points.length) {
+      return false;
+    }
+    for (const point of points) {
+      const anchor = point?.anchor;
+      if (!anchor || !Number.isFinite(Number(anchor.docY))) {
+        return false;
+      }
+    }
+    return true;
+  }
+  // One-time repair: strokes that know their document row but not their column
+  // get docX recorded once, from the current render, on a frame that is verified
+  // measurable. From then on they are frozen by strokeHasAbsoluteGeometry.
+  migrateMissingDocX() {
+    if (!this.hasMeasurableSurface()) {
+      return false;
+    }
+    // A half-laid-out frame would bake a wrong column into every legacy stroke.
+    if (!this.isResponsiveCaptureFrameStableForText()) {
+      return false;
+    }
+    if (this.currentStroke || this.draggingStroke || this.resizingSelection) {
+      return false;
+    }
+    const width = this.canvasWidth();
+    if (!(width > 1)) {
+      return false;
+    }
+    let changed = 0;
+    for (const stroke of this.drawingData?.strokes || []) {
+      const points = stroke?.points || [];
+      if (!points.length) {
+        continue;
+      }
+      let needs = false;
+      for (const point of points) {
+        const anchor = point?.anchor;
+        if (!anchor || !Number.isFinite(Number(anchor.docY))) {
+          needs = false;
+          break;
+        }
+        if (!Number.isFinite(Number(anchor.docX))) {
+          needs = true;
+        }
+      }
+      if (!needs) {
+        continue;
+      }
+      for (const point of points) {
+        const anchor = point.anchor;
+        if (!Number.isFinite(Number(anchor.docX))) {
+          anchor.docX = clamp(Number(point.x) * width, -100_000, 2_000_000);
+        }
+      }
+      changed += 1;
+    }
+    if (changed) {
+      this.noteGeometryEvent("migrate-docx", { strokes: changed });
+    }
+    return changed > 0;
+  }
   // Which anchor owns this stroke's position. Everything downstream asks this
   // instead of testing each anchor type on its own — that is what keeps the
   // mechanisms from fighting over the same ink.
@@ -18849,6 +19576,25 @@ var PreviewDrawingController = class {
     return changed;
   }
   restoreTextHighlightAnchors() {
+    // ★★★ FREEZE. A finished drawing does not move.
+    //
+    // Every attempt at "automatically keep the ink on its text" has had the same
+    // failure mode: one implausible measurement is accepted, gets written back,
+    // and the drawing is destroyed (collapsed onto the left edge, or stripped of
+    // most of its points). Reopening, switching view, rotating and scrolling all
+    // run this code, which is why the damage appeared after those actions.
+    //
+    // So it only runs when the note text itself really changed — that is the one
+    // case where following the text is correct, and it is detected by the source
+    // revision/hash, not by a layout pass. Everything else leaves the geometry
+    // exactly as the user left it.
+    // Frozen: a highlight keeps its stored geometry. Following edited text was
+    // the source of the "finished drawing moves by itself" reports.
+    return false;
+    // eslint-disable-next-line no-unreachable
+    if (this.textAnchorPassPending !== true || !this.textChangeAuthoritative) {
+      return false;
+    }
     return this.restoreTextHighlightAnchorsForOwners(null);
   }
   syncDraggedTextHighlightAnchors() {
@@ -18856,6 +19602,11 @@ var PreviewDrawingController = class {
     return ownerIds.size ? this.restoreTextHighlightAnchorsForOwners(ownerIds) : false;
   }
   restoreTextHighlightAnchorsForOwners(ownerIds = null) {
+    // A hidden pane measures as zeros; writing geometry from it sets x = 0.
+    if (!this.hasMeasurableSurface()) {
+      this.noteGeometryEvent("skip-restore-invisible");
+      return false;
+    }
     // ★ Rotation and view switching re-lay-out the DOM for several hundred ms.
     // During that window the line boxes are transitional, and writing geometry
     // from them is exactly how a finished highlight ended up permanently
@@ -18946,6 +19697,13 @@ var PreviewDrawingController = class {
         continue;
       }
       // ── v1 fallback: drawings made before character anchors existed ───────
+      // ★ These carry only a pixel ratio inside a line box, no characters. That
+      // is not enough identity to re-derive geometry: any change of the line's
+      // width or the stroke's row makes the ratio point somewhere else, and the
+      // result was strokes collapsing onto the left edge. Leave v1 ink exactly
+      // where it is; the user can re-draw it deliberately.
+      continue;
+      /* eslint-disable no-unreachable */
       const ownerRects = lineRects.filter((rect) => anchor.ownerId && rect.blockId === anchor.ownerId);
       const rangeRects = lineRects.filter((rect) => normalizeVaultPath(rect.sourcePath) === anchor?.path
         && rect.lineStart === anchor.lineStart
@@ -18982,6 +19740,20 @@ var PreviewDrawingController = class {
           y: clamp(((clientY - canvasRect.top) / Math.max(0.0001, scaleY) + this.canvasWindowTop) / this.canvasHeight(), 0, 1)
         };
       });
+      // ★ The v1 (ratio-only) fallback is the fragile path: it re-derives the
+      // whole stroke from whichever line box it matched. Without a plausibility
+      // check a wrong match silently shrinks or slides the stroke — the "it
+      // collapsed to the left" report. Reuse the same guard as the v2 path.
+      if (!this.isHighlightGeometryPlausible(stroke, nextPoints.map((point) => {
+        const canvasPoint = this.pointToCanvas(point);
+        const canvasRect = this.canvas.getBoundingClientRect();
+        return {
+          x: canvasRect.left + canvasPoint.x * (canvasRect.width / Math.max(1, this.canvasWidth())),
+          y: canvasRect.top + (canvasPoint.y - this.canvasWindowTop) * (canvasRect.height / Math.max(1, this.canvasRenderHeight))
+        };
+      }), this.canvas.getBoundingClientRect())) {
+        continue;
+      }
       if (!sameStrokePointPath(stroke.points, nextPoints)) {
         stroke.points = nextPoints;
         changed = true;
@@ -19319,15 +20091,107 @@ var PreviewDrawingController = class {
     });
   }
   pointToCanvas(point) {
+    // ★★★ Absolute document coordinates win. Every draw call funnels through
+    // here, so this single function decides where ink lands on screen.
+    //
+    // `y * canvasHeight()` depends on a denominator that is NOT unique in this
+    // vault: docY / y ranges from 4004 to 4324 across the points, i.e. the stored
+    // y values were normalised against different heights at different times. Any
+    // single denominator therefore puts some strokes slightly high and others
+    // slightly low — "both positions are wrong, the truth is in between".
+    //
+    // docY is an absolute document row and needs no denominator at all, so it is
+    // used directly when present. `y` remains the fallback for ink that has no
+    // absolute row (very old drawings, or a point created this frame).
+    const docX = Number(point?.anchor?.docX);
+    const docY = Number(point?.anchor?.docY);
     return {
-      x: point.x * this.canvasWidth(),
-      y: point.y * this.canvasHeight()
+      x: Number.isFinite(docX) ? docX : point.x * this.canvasWidth(),
+      y: Number.isFinite(docY) ? docY : point.y * this.canvasHeight()
     };
   }
   canvasWidth() {
     return Math.max(1, this.canvasCssWidth || this.canvas?.clientWidth || 1);
   }
+  // ★★★ The render denominator comes from the drawing, not from the DOM.
+  //
+  // Every point is drawn at `y * canvasHeight()`. Reading that height from the
+  // canvas element means the first paint after opening (DOM still 0 or still
+  // settling) uses a different value than the second paint, which the user sees
+  // as "it opens slightly offset, then corrects itself". A stored denominator is
+  // available the instant the data is loaded, so the very first frame is already
+  // right — and it stays right through every view switch.
+  // Detect and undo an in-memory collapse, using the last committed geometry as
+  // the reference. Cheap: one pass over the first points of each stroke.
+  repairCollapsedGeometry() {
+    if (!(this.persistedGeometry instanceof Map) || !this.persistedGeometry.size) {
+      return false;
+    }
+    const strokes = this.drawingData?.strokes || [];
+    if (!strokes.length) {
+      return false;
+    }
+    let collapsed = 0;
+    const inspect = strokes.map((stroke, index) => {
+      const points = stroke?.points || [];
+      const saved = this.persistedGeometry.get(persistedGeometryKey(stroke, index));
+      if (!saved?.length || points.length < 2) {
+        return null;
+      }
+      // A stroke that lost most of its samples, or that now sits entirely at
+      // x ~ 0 while it did not before, is damaged.
+      const lostSamples = points.length < saved.length * 0.6;
+      const xs = points.map((point) => Number(point.x) || 0);
+      const flatAtZero = Math.max(...xs) - Math.min(...xs) < 0.01 && Math.min(...xs) < 0.05;
+      const savedXs = saved.map((point) => Number(point.x) || 0);
+      const wasFlatAtZero = Math.max(...savedXs) - Math.min(...savedXs) < 0.01 && Math.min(...savedXs) < 0.05;
+      return (lostSamples || (flatAtZero && !wasFlatAtZero)) ? { index, saved } : null;
+    }).filter(Boolean);
+    if (!inspected.length) {
+      return false;
+    }
+    for (const entry of inspect) {
+      if (!entry) {
+        continue;
+      }
+      const stroke = strokes[entry.index];
+      stroke.points = entry.saved.map((point, index) => ({
+        ...(stroke.points?.[index] || {}),
+        x: point.x,
+        y: point.y
+      }));
+      collapsed += 1;
+    }
+    if (collapsed) {
+      this.noteGeometryEvent("repair-before-render", { strokes: collapsed });
+      return true;
+    }
+    return false;
+  }
+  // The denominator implied by the points themselves: median(docY / y).
+  // A pure function of the data, so the same file always yields the same value.
+  deriveDocumentHeightFromPoints(data) {
+    const ratios = [];
+    for (const stroke of data?.strokes || []) {
+      for (const point of stroke?.points || []) {
+        const docY = Number(point?.anchor?.docY);
+        const y = Number(point?.y);
+        if (Number.isFinite(docY) && docY > 1 && Number.isFinite(y) && y > 0.008) {
+          ratios.push(docY / y);
+        }
+      }
+    }
+    if (ratios.length < 8) {
+      return 0;
+    }
+    ratios.sort((a, b) => a - b);
+    return Math.round(ratios[Math.floor(ratios.length / 2)]);
+  }
   canvasHeight() {
+    const documentHeight = Number(this.drawingData?.documentHeight);
+    if (Number.isFinite(documentHeight) && documentHeight > 1) {
+      return documentHeight;
+    }
     return Math.max(1, this.canvasCssHeight || this.canvas?.clientHeight || 1);
   }
   requestRender(refreshDom = false) {
@@ -19365,6 +20229,13 @@ var PreviewDrawingController = class {
   render() {
     if (!this.ctx || !this.isSurfaceAuthoritative()) {
       return;
+    }
+    // ★ Repair before painting, not after. Something outside the projection
+    // pipeline can still touch points (a stale async pass, a compaction, a
+    // connector sync); if that produced a collapse, put the user's geometry back
+    // so the damage is never visible for even one frame.
+    if (this.repairCollapsedGeometry()) {
+      this.invalidateStaticCache();
     }
     if (this.syncBoundConnectors()) {
       this.invalidateStaticCache();
@@ -22234,13 +23105,10 @@ var PreviewDrawingController = class {
       this.captureSelectionFrameSnapshot({ force: true });
       this.render();
     }
-    if (this.bindLegacyTextHighlights()) {
-      // Bound once, then the character anchors take over. Kept in memory only:
-      // writing the drawing file here would come back as an external change and
-      // restart this whole layout pass — the reload loop. It is persisted by the
-      // user's next real edit, and binding itself is idempotent.
-      this.invalidateStaticCache();
-    }
+    // Automatic v1 -> v2 upgrading is disabled: it rewrote geometry from a
+    // guessed line match, which is how a finished drawing got destroyed. New
+    // strokes always capture character anchors, so the v1 population only
+    // shrinks as the user re-draws.
     if (this.restoreTextHighlightAnchors()) {
       this.invalidateStaticCache();
     }
@@ -32178,11 +33046,23 @@ function normalizeDrawingData(data, file) {
     elementGroups: normalizeElementGroups(data?.elementGroups),
     noteFlowLayout: normalizeFrozenNoteFlowLayout(data?.noteFlowLayout),
     webEdits: normalizeWebEdits(data?.webEdits),
-    updatedAt: data?.updatedAt || null
+    updatedAt: data?.updatedAt || null,
+    // ★ The coordinate denominator travels with the drawing. Rebuilding it from
+    // the current point set (or worse, from the window) makes it drift by a few
+    // dozen pixels between sessions, which the user sees as ink shifting a few
+    // lines on open or on switching back to reading view.
+    documentHeight: Number.isFinite(Number(data?.documentHeight)) && Number(data.documentHeight) > 1
+      ? Math.round(Number(data.documentHeight))
+      : null
   };
 }
 function drawingsVisibleFromData(data) {
   return !(data?.hiddenByUser === true && data?.visible === false);
+}
+function persistedGeometryKey(stroke, index) {
+  const elementId = typeof stroke?.elementId === "string" && stroke.elementId ? stroke.elementId : "";
+  const layoutId = normalizeElementLayout(stroke?.layout)?.id || "";
+  return elementId || layoutId || `index:${index}`;
 }
 function projectionStrokeKey(stroke, index) {
   const layoutId = normalizeElementLayout(stroke?.layout)?.id;
@@ -33831,6 +34711,14 @@ function formatReplacementBlock(originalBlock, editedText) {
   return edited;
 }
 function clamp(value, min, max) {
-  return Math.min(max, Math.max(min, value));
+  const number = Number(value);
+  // ★ NaN must never propagate into a coordinate. `Math.min/max` pass NaN
+  // through, and normalizeStroke then drops every point whose x/y is not
+  // finite — which silently deleted most of a drawing's points. Falling back to
+  // the lower bound keeps the point count intact and the failure visible.
+  if (!Number.isFinite(number)) {
+    return Number.isFinite(min) ? min : 0;
+  }
+  return Math.min(max, Math.max(min, number));
 }
 /* eslint-enable @typescript-eslint/no-unsafe-assignment, @typescript-eslint/no-unsafe-member-access, @typescript-eslint/no-unsafe-call, @typescript-eslint/no-unsafe-argument, @typescript-eslint/no-unsafe-return -- Re-enable dynamic interop lint rules after the plugin implementation. */

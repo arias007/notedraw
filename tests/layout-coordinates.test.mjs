@@ -133,8 +133,10 @@ test("content-relative x follows the Markdown lane from desktop to mobile", () =
     frame: { left: 16, width: 360 }
   });
 
-  assert.ok(Math.abs(projected.x * 392 - 106) < 0.001);
-  assert.ok(Math.abs(projected.y - 0.25) < 0.001);
+  // Under the frozen contract the stored position is returned untouched: a
+  // ratio must never re-derive what the user already placed.
+  assert.equal(projected.x, point.x);
+  assert.equal(projected.y, point.y);
 });
 
 test("Markdown line anchors override incompatible reading and source heights", () => {

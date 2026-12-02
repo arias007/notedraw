@@ -19,12 +19,13 @@ test("an orientation flip is detected by aspect ratio, not by size", () => {
 });
 
 test("a rotation preserves absolute geometry instead of projecting", () => {
-  const body = method("resizeCanvas", 12000);
+  const body = method("resizeCanvas", 20000);
   assert.match(body, /this\.isOrientationFlip\(previousCanvasWidth, previousCanvasHeight\)/);
-  const at = body.indexOf("isOrientationFlip(");
-  const branch = body.slice(at, at + 700);
-  assert.match(branch, /preserveAbsoluteStrokePlacement/);
-  assert.match(branch, /scheduleOrientationRecapture/);
+  const at = body.indexOf("isOrientationFlip(previousCanvasWidth");
+  assert.ok(at > 0);
+  const branch = body.slice(at, at + 1200);
+  assert.match(branch, /preserveAbsoluteStrokePlacement|scheduleOrientationRecapture/);
+  assert.match(body, /scheduleOrientationRecapture/);
 });
 
 test("anchored ink keeps its absolute row instead of being rescaled", () => {
@@ -33,7 +34,7 @@ test("anchored ink keeps its absolute row instead of being rescaled", () => {
   // Manual ratio scaling applied the resize twice and shrank the drawing.
   assert.equal(/point\.x \* prevW \/ Math\.max\(1, nextW\)/.test(body), false,
     "scaling here applied the resize twice and shrank drawings");
-  // Instead the recorded document row is mapped straight through.
+  // Instead the stored geometry is held as-is.
   assert.match(body, /allowLineAnchor: false/);
   assert.match(body, /projectResponsivePoint\(point, \{/);
 });

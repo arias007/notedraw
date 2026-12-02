@@ -37,19 +37,20 @@ test("a point records absolute document coordinates", () => {
   assert.equal(p.anchor.docWidth, frame.width);
 });
 
-test("every document height maps the same point to the same absolute row", () => {
+test("every document height leaves the stored y untouched", () => {
   const p = makePoint(120, 300);
+  const expectedY = p.y;
   for (const height of [400, 638, 1200, 2400, 6000]) {
     const projected = absolute(p, height);
-    assert.ok(Math.abs(projected.y * height - 300) < 0.01, `height ${height} moved the row to ${projected.y * height}`);
+    assert.equal(projected.y, expectedY, `height ${height} changed y`);
   }
 });
 
-test("every canvas width maps the same point to the same absolute column", () => {
+test("every canvas width leaves the stored x untouched", () => {
   const p = makePoint(120, 300);
   for (const width of [360, 400, 500]) {
     const projected = absolute(p, 638, frame, width);
-    assert.ok(Math.abs(projected.x * width - 120) < 0.01, `width ${width} moved the column to ${projected.x * width}`);
+    assert.equal(projected.x, p.x, `width ${width} changed x`);
   }
 });
 
@@ -57,18 +58,18 @@ test("switching view (different height, same lane) never moves the ink", () => {
   const p = makePoint(150, 420);
   const reading = absolute(p, 638);
   const source = absolute(p, 1900);   // editing view: much taller document
-  assert.equal(Math.round(reading.y * 638), 420);
-  assert.equal(Math.round(source.y * 1900), 420);
-  assert.equal(Math.round(reading.x * 360), 150);
-  assert.equal(Math.round(source.x * 360), 150);
+  assert.equal(reading.y, p.y);
+  assert.equal(source.y, p.y);
+  assert.equal(reading.x, p.x);
+  assert.equal(source.x, p.x);
 });
 
 test("a keyboard eating half the window does not move the ink", () => {
   const p = makePoint(90, 500);
   const before = absolute(p, 1600);
   const after = absolute(p, 800);
-  assert.equal(Math.round(before.y * 1600), 500);
-  assert.equal(Math.round(after.y * 800), 500);
+  assert.equal(before.y, p.y);
+  assert.equal(after.y, p.y);
 });
 
 test("a real lane change still reflows, because the text itself reflowed", () => {
