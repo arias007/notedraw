@@ -11731,10 +11731,21 @@ var PreviewDrawingController = class {
     if (Math.abs(sourceWidth - nextWidth) < 0.01 && Math.abs(sourceHeight - nextHeight) < 0.01) {
       return;
     }
+    // ★★★ 分母固定后，y 不需要任何补偿。
+    //
+    // y 是「相对 documentHeight」的比例，而 canvasHeight() 恒返回 documentHeight，
+    // 所以 y * canvasHeight() 与画布实际高度无关 —— y 本身已经是最终值。
+    //
+    // 之前的写法按 sourceHeight/nextHeight 缩放 y，会在「开屏先按实测高度渲染、
+    // 数据到位后切到存值」那一下把整篇墨迹缩一遍 —— 这正是重新打开后整体偏移。
+    // 横向仍按宽度比例补偿，因为宽度是真实的可用宽度，旋转/分屏确实会变。
+    const fixedDocumentHeight = Number(this.drawingData?.documentHeight) > 1;
     const preserve = (points) => (Array.isArray(points) ? points : []).map((point) => ({
       ...point,
       x: clamp(Number(point?.x || 0) * sourceWidth / Math.max(1, nextWidth), 0, 1),
-      y: clamp(Number(point?.y || 0) * sourceHeight / Math.max(1, nextHeight), 0, 1)
+      y: fixedDocumentHeight
+        ? clamp(Number(point?.y || 0), 0, 1)
+        : clamp(Number(point?.y || 0) * sourceHeight / Math.max(1, nextHeight), 0, 1)
     }));
     for (const stroke of this.drawingData?.strokes || []) {
       stroke.points = preserve(stroke.points);
@@ -12158,13 +12169,16 @@ var PreviewDrawingController = class {
       width = Math.max(1, Math.round(measured.width));
       const measuredHeight = Math.max(1, Math.round(measured.height));
       const extentFrame = measureResponsiveContentFrame(this.previewEl, this.surfaceType, width, this.canvas, visualScale);
-      height = this.drawingsLoaded
-        ? estimateStableElementLayoutExtent((this.drawingData?.strokes || []).map((stroke) => stroke.layout), {
-          canvasWidth: width,
-          frame: extentFrame,
-          minHeight: measuredHeight
-        })
-        : measuredHeight;
+      // ★★★ 画布高度 = 渲染坐标的分母（`y * canvasHeight()`）。
+      //
+      // 这里原来有两个来源：DOM 测量值，和 estimateStableElementLayoutExtent
+      // 用元素 layout 反推的估算值。后者每次加载都会算出一个略有不同的数，
+      // 于是同一份数据在不同次打开时落在不同的行上 —— 用户看到的是「重启后
+      // 整体偏移」和「个别元素自己漂」。
+      //
+      // 现在分母只来自绘图文件里的 documentHeight：写进文件、只读不改，
+      // 同一份数据在任何一次打开、任何设备上都是同一个数。
+      height = this.resolveStableCanvasHeight(measuredHeight);
     } else {
       width = this.canvasCssWidth;
       height = this.canvasCssHeight;
@@ -14558,6 +14572,17 @@ var PreviewDrawingController = class {
   canZoomReadingSurface() {
     return ["preview", "source"].includes(this.surfaceType) && !this.embeddedSurface;
   }
+  // ★ 只有「选择」工具允许缩放。画笔/水彩/文字等工具下，第二根手指只做
+  // 滚动和移动画布 —— 一边画一边缩放会让手指位置和墨迹立刻对不上。
+  //
+  // 注意：这个判断只能用在「是否改变缩放」，不能用来挡整个手势处理，
+  // 因为平移滚动也走同一条路径（setReadingZoom → calculatePinchPanScroll）。
+  canChangeReadingZoom() {
+    if (!this.canZoomReadingSurface()) {
+      return false;
+    }
+    return !(this.active && this.toolMode !== TOOL_SELECT);
+  }
   usesVisualReadingZoom() {
     return this.surfaceType === "preview" && !this.embeddedSurface;
   }
@@ -15182,8 +15207,11 @@ var PreviewDrawingController = class {
     if (!this.canZoomReadingSurface()) {
       return false;
     }
-    const next = clamp(Number(value) || 1, MIN_READING_ZOOM, MAX_READING_ZOOM);
+    const requested = clamp(Number(value) || 1, MIN_READING_ZOOM, MAX_READING_ZOOM);
     const previous = this.readingZoom || 1;
+    // 当前工具不允许缩放时，把目标锁回当前值：位置平移照常计算，
+    // 只是缩放比例不变。这样双指上下滑动在画笔工具下依然能滚动。
+    const next = this.canChangeReadingZoom() ? requested : previous;
     const zoomChanged = Math.abs(next - previous) >= 0.001;
     const previousClientPoint = options.previousClientPoint || clientPoint;
     if (!zoomChanged && !previousClientPoint) {
@@ -18358,7 +18386,33 @@ var PreviewDrawingController = class {
   canvasWidth() {
     return Math.max(1, this.canvasCssWidth || this.canvas?.clientWidth || 1);
   }
+  // 画布高度是渲染分母，必须与「当前环境」无关。优先用文件里存的值；
+  // 只有老数据没有这个字段时才测量一次，并立刻记下来随下次保存写入。
+  resolveStableCanvasHeight(measuredHeight) {
+    const stored = Number(this.drawingData?.documentHeight);
+    if (Number.isFinite(stored) && stored > 1) {
+      return Math.round(stored);
+    }
+    const measured = Math.max(1, Math.round(Number(measuredHeight) || 1));
+    // 首次测量：如果这个 surface 之前已经有一个稳定值，沿用它，
+    // 避免「第一帧测量 vs 稳定帧测量」把笔迹挪一个位置。
+    const previous = Number(this.stableCanvasHeight);
+    if (Number.isFinite(previous) && previous > 1
+      && Math.abs(measured - previous) / previous < 0.06) {
+      return previous;
+    }
+    this.stableCanvasHeight = measured;
+    if (this.drawingData) {
+      this.drawingData.documentHeight = measured;
+    }
+    return measured;
+  }
   canvasHeight() {
+    // 分母优先取文件里的固定值，退回到当前画布尺寸。
+    const stored = Number(this.drawingData?.documentHeight);
+    if (Number.isFinite(stored) && stored > 1) {
+      return Math.round(stored);
+    }
     return Math.max(1, this.canvasCssHeight || this.canvas?.clientHeight || 1);
   }
   requestRender(refreshDom = false) {
@@ -30973,7 +31027,13 @@ function normalizeDrawingData(data, file) {
     elementGroups: normalizeElementGroups(data?.elementGroups),
     noteFlowLayout: normalizeFrozenNoteFlowLayout(data?.noteFlowLayout),
     webEdits: normalizeWebEdits(data?.webEdits),
-    updatedAt: data?.updatedAt || null
+    updatedAt: data?.updatedAt || null,
+    // ★ 渲染分母随数据一起保存。它是 `y * canvasHeight()` 里的分母，
+    // 不写进文件就只能每次重新测量，而每次测量都会有几十像素差异 ——
+    // 那就是「重启后整体偏移」「个别元素自己漂」的来源。
+    documentHeight: Number.isFinite(Number(data?.documentHeight)) && Number(data.documentHeight) > 1
+      ? Math.round(Number(data.documentHeight))
+      : null
   };
 }
 function drawingsVisibleFromData(data) {

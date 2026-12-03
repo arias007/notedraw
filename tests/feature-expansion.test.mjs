@@ -89,7 +89,11 @@ test("reading zoom preserves wrapping while edit zoom can reflow", async () => {
   assert.match(source, /calculatePinchPanScroll\(\{[\s\S]*previousCenter,[\s\S]*nextCenter,[\s\S]*zoomRatio: ratio/);
   assert.match(source, /originX: origin\.x,[\s\S]*originY: origin\.y/);
   assert.match(source, /handleMultiTouchScroll\(event\)[\s\S]*window\.requestAnimationFrame/);
-  assert.match(source, /return \["preview", "source"\]\.includes\(this\.surfaceType\) && !this\.embeddedSurface/);
+  // 5.0.1 把这一行拆成多步，并加了「只有选择工具才能缩放」的门槛。
+  assert.match(source, /return \["preview", "source"\]\.includes\(this\.surfaceType\) && !this\.embeddedSurface;/);
+  // 缩放能力判断拆成了独立方法，避免把平移滚动一起挡掉。
+  assert.match(source, /canChangeReadingZoom\(\) \{/);
+  assert.match(source, /return !\(this\.active && this\.toolMode !== TOOL_SELECT\);/);
   assert.match(source, /usesVisualReadingZoom\(\)/);
   assert.match(source, /inheritedReadingLayoutZoom/);
   assert.match(source, /applyInheritedReadingLayoutZoom\(target\)/);

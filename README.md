@@ -367,7 +367,35 @@ The current package focuses on the local Obsidian plugin runtime. The API and DO
 
 ## Version
 
-Current version: `5.0.0`.
+Current version: `5.0.2`.
+
+### 5.0.2 — 双指滚动回来了，重开也不再偏移
+
+5.0.1 修缩放时踩了两个坑，都是「改了同一处却影响到别处」：
+
+- **画笔/水彩工具无法双指上下滑动**。缩放门槛加在了 `canZoomReadingSurface()`，
+  而平移滚动也走 `setReadingZoom()`（`calculatePinchPanScroll` 就在里面），
+  于是门槛把滚动一起挡掉了。现在门槛搬到 `canChangeReadingZoom()`，
+  `setReadingZoom` 在不能缩放时把目标锁回当前比例 —— **平移照常计算，只是不改变缩放**。
+- **重新打开后整体偏移**。开屏先按实测高度（4524）渲染，数据到位后切到存值（4072），
+  `preserveAbsoluteStrokePlacement` 按 `sourceHeight/nextHeight` 把 `y` 缩了一遍。
+  分母固定后 `y` 本来就是最终值，不需要任何补偿 —— 现在只有横向仍按宽度比例补偿
+  （旋转/分屏确实会改变可用宽度），纵向在存在 `documentHeight` 时原样保留。
+
+### 5.0.1 — 固定分母，双指缩放只留给选择工具
+
+重启后整体偏移、个别元素自己漂 —— 同一个原因：**画布高度有两个来源**。
+`y * canvasHeight()` 里的分母，原来可能来自 DOM 测量，也可能来自
+`estimateStableElementLayoutExtent` 用元素 layout 反推的估算。两者每次加载都会差
+几十像素，同一份数据就落在不同的行上。
+
+- 分母改为**只读绘图文件里的 `documentHeight`**；老数据没有这个字段时测量一次并
+  立刻写回文件。同一份数据在任何一次打开、任何设备上都是同一个数。
+- 首帧测量与稳定帧测量相差 6% 以内时沿用上一个值，避免开屏时墨迹被挪一下。
+- `documentHeight` 加进 `normalizeDrawingData` 白名单，否则保存时会被丢掉。
+
+**双指缩放只在「选择」工具下生效。** 画笔、水彩、文字等工具下第二根手指只做滚动和
+移动画布 —— 一边画一边缩放会让手指位置和墨迹立刻对不上。
 
 ### 5.0.0 — rebuilt on 4.1.3: interaction restored, stability kept
 
