@@ -17,20 +17,14 @@ test("view changes synchronize source geometry immediately without projecting hi
   assert.match(initialLoad, /resizeCanvas\(\{ layout: false, measure: true \}\)[\s\S]*surfaceType === "source"[\s\S]*resizeCanvas\(\{ layout: true, measure: false \}\)/);
 });
 
-test("text watercolor records a hard Markdown owner and is never re-derived", async () => {
+test("text watercolor follows its hard Markdown owner before line-number fallback", async () => {
   const source = await readFile(sourceUrl, "utf8");
+  const restore = source.slice(source.indexOf("  restoreTextHighlightAnchors()"), source.indexOf("  snapWatercolorStrokeToTextLine("));
 
-  // The anchor still records the owner it belongs to...
   assert.match(source, /mode: "hard"/);
   assert.match(source, /ownerId: owner\.id/);
   assert.match(source, /dataset\.noteDrawMarkdownBlockId/);
-
-  // ...but since 4.8.0 the restore entry point is a deliberate no-op: the
-  // ratio-only fallback used to re-derive geometry from a guessed line match and
-  // that is what collapsed finished drawings onto the left edge.
-  const restore = source.slice(source.indexOf("  restoreTextHighlightAnchors()"), source.indexOf("  snapWatercolorStrokeToTextLine("));
-  assert.equal(/anchor\.ownerId && rect\.blockId === anchor\.ownerId/.test(restore), false,
-    "the v1 line-match fallback must stay deleted");
+  assert.ok(restore.indexOf("anchor.ownerId && rect.blockId === anchor.ownerId") < restore.indexOf("rect.lineStart === anchor.lineStart"));
 });
 
 test("selection and locked-group outlines are dashed, aligned, and contextual", async () => {

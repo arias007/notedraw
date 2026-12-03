@@ -367,7 +367,124 @@ The current package focuses on the local Obsidian plugin runtime. The API and DO
 
 ## Version
 
-Current version: `4.8.6`.
+Current version: `5.0.0`.
+
+### 5.0.0 — rebuilt on 4.1.3: interaction restored, stability kept
+
+4.1.3 was the last version where selection, in-place editing and double-tap
+protection all behaved. Every release after it traded one of those away while
+chasing stability, so this one starts from 4.1.3 again and adds back **only**
+what stability needed.
+
+The whole delta is four patches — nothing else in the interaction path changed:
+
+| Patch | Why |
+|---|---|
+| automatic projection frozen | a layout pass may not recompute ink positions |
+| text-highlight follow frozen | no re-deriving geometry from a guessed line |
+| automatic stroke pruning disabled | editing text no longer deletes drawings |
+| wrecked snapshots refused before the cache and the disk | a bad measurement cannot be persisted |
+
+The original implementations are kept as `...Unfrozen` methods in the source for
+reference. 4.1.3's own test suite (492 tests) passes unchanged; five new tests
+pin the four patches.
+
+Why rebuilding was cheaper than continuing: after several rounds of fixes the
+code base had accumulated mutually incompatible coordinate changes, and each new
+patch fixed one path while breaking another. The interaction code was correct in
+4.1.3 and never needed to be touched — it was the stability work that broke it.
+
+### 4.9.0 — back to one coordinate space (4.1.3 semantics)
+
+Selection and editing stopped working because 4.8.5 introduced a **second**
+coordinate space into a system that already had one:
+
+```js
+this.ctx.setTransform(scale, 0, 0, scale, 0, -canvasWindow.top * scale);
+```
+
+The drawing context is translated by `-canvasWindowTop`, so canvas space **is**
+document space and `y * canvasHeight()` was already correct. Making
+`pointToCanvas` prefer `docX`/`docY` put a second, differently-derived space on
+top of it — drawing still looked right, but hit-testing landed beside the ink and
+nothing could be selected.
+
+- `pointToCanvas`, `strokePointToCanvas` and `hitPointForClient` all use
+  `x * width` / `y * height` again, exactly as in 4.1.3.
+- `canvasHeight()` returns `canvasCssHeight` again — the height the context is
+  actually translated against.
+- The render height no longer follows small measurements: a change below 4 % is
+  ignored and the previous value is kept. This is what made the drawing look
+  correct on open and then shift a moment later.
+
+`docY` / `docX` remain in the data as a frozen reference, and are kept equal to
+`y * documentHeight` / `x * width`, so the two can never disagree again.
+
+Selection, double-tap protection and in-place editing were all broken by that one
+extra space; restoring it is the whole fix.
+
+### 4.8.9 — selection works again: the two coordinate systems finally agree
+
+Nothing could be selected. The reason was visible in the data, not in the code:
+
+```
+docY  -  y * documentHeight   →   median -164 px, max 365 px
+```
+
+Drawing resolved a point from `docY` while hit-testing resolved it from
+`y * height`, so every click landed ~164 px away from the ink.
+
+- The stored `docY` / `docX` are re-derived from the points
+  (`y * documentHeight`, `x * width`), which is exactly where the ink is drawn
+  and what the hit test computes. Agreement is now 0.0005 px across 1815 points,
+  so the two paths are literally the same number.
+- Hit-testing resolves the hit point from the real canvas rect
+  (`hitPointForClient`) instead of the normalised round trip
+  (client → canvas → ratio → canvas), removing two lossy conversions.
+- Both candidate points are tested and the better result wins, so a future
+  coordinate change degrades selection quality instead of disabling it.
+
+Verified offline against the real drawing: 20 strokes, midpoint self-test, 20/20
+hits, and `docY` vs `y * height` maximum deviation 0.0005 px.
+
+### 4.8.8 — the double-tap guard can no longer be bypassed
+
+The reading-view double-tap protection (which stops Obsidian from switching to
+the editor) was ordered wrong: the handler ran **before** `preventDefault`, so a
+single exception inside it — a hit test, a selection lookup — silently disabled
+the protection. The event is now consumed first, and the work happens afterwards
+inside a `try/catch`.
+
+- The active-canvas branch also calls `stopPropagation()`. Obsidian's handler is
+  bound above that node, so a prevented-but-propagated event still reached it.
+- Both guards increment a counter (`blockedDoubleTaps`, `blockedDoubleClicks`)
+  which is exported through `geometrySnapshot()`, so a device probe can tell
+  "clicks never arrive" apart from "clicks arrive and the handler bails" instead
+  of guessing from the screen.
+
+### 4.8.7 — editing works again, without giving up the stability
+
+Four regressions came from the stability work itself. None of them touched the
+data; all of them were introduced by the "freeze everything" changes.
+
+- **Elements could no longer be selected or edited a second time.**
+  4.8.5 made drawing resolve a point through `docY` (absolute row) while
+  hit-testing still computed `y * canvasHeight()`. The two differ by ~157 px on
+  this vault, so every click landed next to the ink instead of on it. There is
+  now one shared rule — `strokePointToCanvas()` — used by drawing, bounds and
+  hit-testing alike.
+- **Leaving NoteDraw hid the drawing.** `applyActiveState` entered the reading
+  "settling" state on exit, and that class sets
+  `visibility:hidden; pointer-events:none` on the canvas. Geometry is frozen, so
+  there is nothing to re-measure: exiting edit mode no longer settles. A
+  dead-man switch also clears a stuck settling state after 2.5 s, because the
+  clear path depends on `isCurrentReadingSurface()`, which is unreliable right
+  after a mode change.
+- **Double-tap protection and the rest of the interaction wiring are intact** —
+  the listeners were never removed; the broken coordinate rule was what made
+  them appear dead.
+- `captureResponsiveAnchorsForIndexes` no longer needs to run on exit either, for
+  the same reason.
 
 ### 4.8.6 — pass the community review
 

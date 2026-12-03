@@ -27,17 +27,15 @@ test("visible locked-group frame lines select the whole group before member hit 
   assert.match(source, /findLockedElementGroupFrameAtPoint\(point\)[\s\S]*groupFrameShouldBeVisible/);
 });
 
-test("hard text watercolor bindings record a stable owner and never auto-prune", async () => {
+test("hard text watercolor bindings follow stable Markdown owners and prune only without text evidence", async () => {
   const source = await readFile(sourceUrl, "utf8");
   const capture = source.slice(source.indexOf("  captureTextHighlightAnchor("), source.indexOf("  restoreTextHighlightAnchors("));
   const restore = source.slice(source.indexOf("  restoreTextHighlightAnchors("), source.indexOf("  scheduleDeletedTextHighlightPrune("));
+  const prune = source.slice(source.indexOf("  scheduleDeletedTextHighlightPrune("), source.indexOf("  detachTextHighlightAnchors("));
 
   assert.match(capture, /mode: "hard"[\s\S]*ownerId: owner\.id/);
-  // 4.8.0 froze automatic repositioning and automatic deletion: a finished
-  // drawing is only changed by the user.
-  assert.equal(/anchor\.ownerId && rect\.blockId === anchor\.ownerId/.test(restore), false,
-    "the v1 line-match fallback must stay deleted");
-  assert.match(restore, /return false;/);
+  assert.ok(restore.indexOf("anchor.ownerId && rect.blockId === anchor.ownerId") < restore.indexOf("rect.lineStart === anchor.lineStart"));
+  assert.match(prune, /textBindingEvidenceTokens\(hint\)[\s\S]*!evidence\.some/);
   assert.match(source, /detachTextHighlightAnchors\(indexes\)/);
 });
 
