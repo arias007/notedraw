@@ -367,7 +367,37 @@ The current package focuses on the local Obsidian plugin runtime. The API and DO
 
 ## Version
 
-Current version: `5.0.2`.
+Current version: `5.0.4`.
+
+### 5.0.4 — 第二个魔法棒来自另一篇笔记的控制器
+
+5.0.3 排除了 `.markdown-preview-view` 里的 iframe，但设备上的实测显示两个按钮
+**都挂在同一个 `view-actions` 上**，其中一个是属于
+`player.bilibili.com__5b9bcfe5.md` 的 webview 控制器 —— 那篇笔记早就没打开了。
+
+两个判据都太松：
+
+- **iframe 是否算独立表面**：原来只看它是不是在笔记内容里。内嵌播放器可能挂在属性面板
+  或别的容器，仍然被选中。现在改为**看它所属 leaf 的类型**，只有
+  `webview / web-view / browser / iframe / mobile-webviewer` 这类才算。
+- **按钮挂到哪里**：`installSurfaceButton` 直接用 `view-actions` 作宿主，
+  没有检查这个工具栏是否属于控制器自己的视图。现在要求
+  `controller.view.containerEl.contains(actions)`，否则不安装。
+
+### 5.0.3 — 内嵌 iframe 不再算独立表面，魔法棒不再重复
+
+两个现象来自同一处判断：
+
+- **出现两个魔法棒、涂鸦钉在屏幕上不跟笔记滚动**。`findWebviewSurfaces` 把
+  **笔记里内嵌的任意 iframe**（B 站播放器、PDF 预览等）当成了独立的绘图表面，
+  于是给那个元素装上第二个魔法棒，画布也固定在该元素上。
+  现在只有「整个 leaf 就是网页视图」才算 webview 表面；落在
+  `.markdown-preview-view` / `.markdown-embed-content` / `.cm-editor` 里的 iframe 一律排除，
+  内嵌内容由外层笔记的画布统一绘制。
+- **按钮会累积**。`installSurfaceButton` 每次都新建并追加，而按钮挂在
+  `view-actions` / `.mwv-toolbar` 上（在 `preview` 之外，`cleanupDrawingUi` 找不到），
+  重建一次就多一个。现在安装前复用已有按钮、清掉同宿主残留，并在每次
+  `syncWebviewControllers` 前按视图去重。
 
 ### 5.0.2 — 双指滚动回来了，重开也不再偏移
 

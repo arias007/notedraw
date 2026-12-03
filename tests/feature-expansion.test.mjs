@@ -619,7 +619,9 @@ test("Obsidian graph views keep their native canvases and interactions", async (
   assert.match(webviewSync, /isNativeGraphWorkspaceType\(workspaceViewType\(view\)\)[\s\S]*this\.cleanupNativeGraphWorkspaceView\(view, surface\);\s*continue;/);
   assert.match(workspaceSync, /if \(isNativeGraphWorkspaceType\(viewType\)\) \{\s*this\.cleanupNativeGraphWorkspaceView\(view, view\?\.contentEl \|\| findWorkspaceDrawingSurface\(view\)\);\s*continue;/);
   assert.match(workspaceSync, /controller\?\.plugin === this && controller !== registeredController[\s\S]*controller\.destroy\?\.\(\)/);
-  assert.match(source, /return !isNativeGraphWorkspaceType\(viewType\) && !element\.closest/);
+  // 5.0.3 拆成了多步：图视图、NoteDraw 自己的面板、笔记内嵌 iframe 都要排除。
+  assert.match(source, /if \(isNativeGraphWorkspaceType\(viewType\)\) \{\s*return false;/);
+  assert.match(source, /if \(element\.closest\("\.notedraw-toolbar/);
   assert.match(source, /!isWebviewWorkspaceType\(viewType\) && !isNativeGraphWorkspaceType\(viewType\)/);
   assert.match(source, /preview\.style\?\.removeProperty\(property\)/);
 });

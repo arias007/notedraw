@@ -4682,7 +4682,40 @@ var NoteDrawPlugin = class extends Plugin {
       }
     }
   }
+  // 同一个视图中只保留一个 NoteDraw 按钮，多余的删掉。
+  pruneDuplicateSurfaceButtons() {
+    const byView = new Map();
+    const buttons = Array.from(activeDocument.querySelectorAll(
+      ".notedraw-webview-button, .notedraw-fallback-button"
+    ));
+    for (const button of buttons) {
+      if (!button?.isConnected) {
+        continue;
+      }
+      const view = button.closest(".workspace-leaf-content") || button.closest(".view-content") || activeDocument.body;
+      const owner = button._noteDrawController;
+      const key = view;
+      const entry = byView.get(key);
+      if (!entry) {
+        byView.set(key, button);
+        continue;
+      }
+      // 保留仍然绑定着活控制器的那个；两个都活着就保留第一个。
+      const entryAlive = entry._noteDrawController && !entry._noteDrawController.destroyed;
+      const thisAlive = owner && !owner.destroyed;
+      if (entryAlive && !thisAlive) {
+        entry.remove();
+        byView.set(key, button);
+      } else {
+        button.remove();
+      }
+    }
+  }
   syncWebviewControllers() {
+    // ★ 每个视图最多允许一个 NoteDraw 按钮。webview 控制器会被反复重建，
+    // 而按钮挂在这个视图的工具栏上（不在 preview 内部，cleanupDrawingUi 找不到），
+    // 于是每次重建都多留一个 —— 这就是截图里两个魔法棒。
+    this.pruneDuplicateSurfaceButtons();
     for (const leaf of collectWorkspaceLeaves(this.app)) {
       const view = leaf?.view;
       if (isNativeGraphWorkspaceType(workspaceViewType(view))) {
@@ -4907,7 +4940,38 @@ var NoteDrawPlugin = class extends Plugin {
   }
   installSurfaceButton(controller) {
     const actions = findWebviewButtonHost(controller.previewEl, controller.view);
+    // ★ 按钮只能出现在它自己那个视图的工具栏里。
+    //
+    // 之前一个属于 player.bilibili.com__xxx.md 的 webview 控制器，
+    // 把自己的按钮挂到了当前 markdown 笔记的 view-actions 上 —— 于是这篇笔记
+    // 出现了两个魔法棒，其中一个操作的是另一篇笔记。
+    const ownerContainer = controller.view?.containerEl;
+    if (actions && ownerContainer && !ownerContainer.contains(actions)) {
+      return null;
+    }
     const inline = actions && !actions.classList?.contains("view-actions");
+    // ★ 幂等：如果这个宿主里已经有本插件的按钮，复用而不是再追加一个。
+    // 原实现每调用一次就新建一个，而 webview 控制器会周期性重新同步，
+    // 于是工具栏里堆出两个魔法棒（截图里的现象）。
+    const host = actions || controller.previewEl;
+    const existingButton = host?.querySelector?.(".notedraw-webview-button, .notedraw-fallback-button");
+    if (existingButton && existingButton.isConnected) {
+      existingButton._noteDrawController = controller;
+      this.setAccessibleLabel(
+        existingButton,
+        controller.surfaceType === "webview" ? "editWebviewDraw" : "editTextDraw"
+      );
+      this.cleanupHeaderButtons(controller.view, existingButton);
+      return existingButton;
+    }
+    // ★ 清掉同一宿主里残留的旧按钮（包括别的控制器留下的）。
+    // 原来 cleanupDrawingUi 只在 preview 内部查找，而按钮挂在 view-actions /
+    // mwv-toolbar 上（在 preview 之外），所以旧按钮永远清不掉、越堆越多。
+    for (const stale of Array.from(host?.querySelectorAll?.(".notedraw-webview-button, .notedraw-fallback-button") || [])) {
+      if (stale !== existingButton) {
+        stale.remove();
+      }
+    }
     const button = activeDocument.createElement(inline ? "button" : "div");
     if (inline) {
       button.setAttribute("type", "button");
@@ -29770,10 +29834,43 @@ function findWebviewSurfaces(root) {
     ".workspace-leaf-content[data-type*='iframe'] .view-content"
   ];
   const candidates = selectors.flatMap((selector) => Array.from(root.querySelectorAll(selector)));
-  const iframeHosts = Array.from(root.querySelectorAll("webview, iframe")).map((element) => element.closest(".mwv-embed[data-url], .view-content, .workspace-leaf-content") || element);
+  // ★★★ 只承认「这整个 leaf 就是一个网页视图」的情况。
+  //
+  // 原来的 iframeHosts 把**笔记里内嵌的任意 iframe**（B 站播放器、PDF 预览、
+  // 任何 embed）都当成独立的绘图表面，于是：
+  //   1. 给那个内嵌元素装上了第二个魔法棒（截图里两个）；
+  //   2. 它的画布固定在那个元素上、不跟笔记一起滚动，涂鸦看起来「钉在屏幕上」。
+  // 内嵌内容应该由外层笔记的画布统一绘制，不需要自己的控制器。
+  const inNoteContent = (element) => Boolean(element.closest(
+    ".markdown-preview-view, .markdown-reading-view, .markdown-embed-content, .cm-editor, .markdown-source-view"
+  ));
+  // ★★★ iframe 只有在「它所在的 leaf 本身就是网页视图」时才算独立表面。
+  //
+  // 光排除 .markdown-preview-view 不够：笔记里内嵌的播放器可能挂在属性面板、
+  // 独立块或别的容器里，仍然会被选中 —— 于是给当前视图的工具栏挂上了第二个
+  // 魔法棒，而那个控制器其实属于另一篇笔记（player.bilibili.com__xxx.md）。
+  // 判据改成看 leaf 的类型。
+  const WEBVIEW_LEAF_TYPES = /webview|web-view|browser|iframe|mobile-webviewer/;
+  const leafTypeOf = (element) => String(
+    element?.closest?.(".workspace-leaf-content")?.dataset?.type || ""
+  ).toLowerCase();
+  const iframeHosts = Array.from(root.querySelectorAll("webview, iframe"))
+    .map((element) => element.closest(".mwv-embed[data-url], .view-content, .workspace-leaf-content") || element)
+    .filter((element) => WEBVIEW_LEAF_TYPES.test(leafTypeOf(element)));
   return uniqueConnectedElements([...candidates, ...iframeHosts]).filter((element) => {
     const viewType = String(element.closest?.(".workspace-leaf-content")?.dataset?.type || "").toLowerCase();
-    return !isNativeGraphWorkspaceType(viewType) && !element.closest(".notedraw-toolbar, .notedraw-palette-panel, .notedraw-brush-panel, .notedraw-text-panel");
+    if (isNativeGraphWorkspaceType(viewType)) {
+      return false;
+    }
+    if (element.closest(".notedraw-toolbar, .notedraw-palette-panel, .notedraw-brush-panel, .notedraw-text-panel")) {
+      return false;
+    }
+    // 只有网页类型的 leaf 才算绘图表面；markdown leaf 里的一切由外层画布负责。
+    const leafType = leafTypeOf(element);
+    if (leafType && !WEBVIEW_LEAF_TYPES.test(leafType)) {
+      return false;
+    }
+    return !inNoteContent(element);
   });
 }
 function findWebviewButtonHost(previewEl, view) {
