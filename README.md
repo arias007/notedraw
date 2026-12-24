@@ -367,7 +367,13 @@ The current package focuses on the local Obsidian plugin runtime. The API and DO
 
 ## Version
 
-Current version: `5.1.10`.
+Current version: `5.1.11`.
+
+### 5.1.11 — community review lint 二次修（setProperty 也被 no-static-styles-assignment 拦）
+
+- `pusher.style.setProperty("margin-bottom", "0px")` 改为 `setNoteDrawCssProps(pusher, { marginBottom: "0px" })`（该规则对 setProperty 的字面量值同样报错）。
+- styles.css 加 `.markdown-preview-pusher[data-note-draw-virtual-pusher="true"] { margin-bottom: 0 !important; }` 作为老版本兜底。
+- 行为不变。
 
 ### 5.1.10 — community review 修 lint（5.1.9 被 no-static-styles-assignment 拦下）
 

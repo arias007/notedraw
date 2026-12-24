@@ -1461,3 +1461,8 @@
     max-width: calc(100vw - 16px);
   }
 }
+
+/* Reading zoom: full-display mode zeroes the pusher margin without inline style assignment. */
+.markdown-preview-pusher[data-note-draw-virtual-pusher="true"] {
+  margin-bottom: 0 !important;
+}

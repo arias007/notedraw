@@ -15026,7 +15026,7 @@ var PreviewDrawingController = class {
       sizer.setChildrenInPlace(desiredChildren);
     }
     if (pusher.style.marginBottom !== "0px") {
-      pusher.style.setProperty("margin-bottom", "0px");
+      setNoteDrawCssProps(pusher, { marginBottom: "0px" });
     }
     if (sizer.style.minHeight) {
       sizer.style.removeProperty("min-height");
