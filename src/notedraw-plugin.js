@@ -6801,6 +6801,8 @@ var PreviewDrawingController = class {
     this.activePointerId = null;
     this.pendingSelectionTap = null;
     this.textHighlightLineRects = [];
+    this.textHighlightRealignTimer = null;
+    this.textHighlightRealignSignature = "";
     this.textHighlightTarget = null;
     this.connectorGesture = null;
     this.connectorReconnect = null;
@@ -6921,7 +6923,10 @@ var PreviewDrawingController = class {
     this.floatingControlsHost = null;
     this.floatingControlsInBody = false;
     this.textPreset = this.runtimeSettings.lastTextPreset;
-    this.readingZoom = this.runtimeSettings.lastReadingZoom;
+    // ★★★ 源码模式的 readingZoom 是「布局缩放」，不能拿阅读偏好 lastReadingZoom 当初值。
+    // 它一经 sourceLayoutZoom 被阅读视图继承成 inheritedReadingLayoutZoom，正文就被
+    // CSS zoom 缩一档而画布墨迹不缩 —— 墨迹相对文字从上往下逐渐上漂。
+    this.readingZoom = this.surfaceType === "source" ? 1 : this.runtimeSettings.lastReadingZoom;
     // Keep the source layout zoom separate from the reading surface zoom.
     // The former preserves wrapping across a view switch; the latter is only
     // a reading-view viewport preference and must not overwrite that layout.
@@ -7713,6 +7718,7 @@ var PreviewDrawingController = class {
       this.initialReadingCommittedSignature = this.readingSurfaceGeometrySignature();
       this.initialReadingLayoutSettled = true;
       this.setReadingSurfaceSettling(false);
+      this.scheduleTextHighlightRealign(80);
       return true;
       } finally {
         if (settlementGeneration === this.surfaceStateGeneration) {
@@ -8442,6 +8448,7 @@ var PreviewDrawingController = class {
     }
     this.cancelPositionFrame();
     this.cancelReadingVirtualSectionSync();
+    this.cancelTextHighlightRealign();
     this.cancelReadingZoomSettle();
     this.cancelSelectionFrameRecovery();
     this.cancelMarkdownIdentityRestore();
@@ -8564,6 +8571,7 @@ var PreviewDrawingController = class {
     this.underlayCanvas = null;
     this.staticCanvas = null;
     this.canvas = null;
+    this.releaseReadingRendererVirtualDisplayGuard();
     this.clearReadingZoomStyles();
     this.restoreReadingZoomStage();
     this.disposeRegisteredSurfaceViewport?.();
@@ -8870,6 +8878,7 @@ var PreviewDrawingController = class {
     this.noteViewportZoomChange();
     this.syncFloatingControlClasses();
     this.applyReadingZoom();
+    this.scheduleTextHighlightRealign(180);
     const previewWidth = Math.max(0, Number(this.previewEl?.clientWidth) || 0);
     const widthChanged = this.lastObservedPreviewWidth > 0 && Math.abs(previewWidth - this.lastObservedPreviewWidth) >= 1;
     this.lastObservedPreviewWidth = previewWidth;
@@ -9896,7 +9905,9 @@ var PreviewDrawingController = class {
     noteDrawSettings.lastPenVariant = normalizeBrushVariant(BRUSH_PEN, this.brushVariants[BRUSH_PEN]);
     noteDrawSettings.lastWatercolorVariant = normalizeBrushVariant(BRUSH_WATERCOLOR, this.brushVariants[BRUSH_WATERCOLOR]);
     noteDrawSettings.lastTextPreset = normalizeTextPreset(this.textPreset);
-    noteDrawSettings.lastReadingZoom = clamp(Number(this.readingZoom) || 1, MIN_READING_ZOOM, MAX_READING_ZOOM);
+    if (this.surfaceType !== "source") {
+      noteDrawSettings.lastReadingZoom = clamp(Number(this.readingZoom) || 1, MIN_READING_ZOOM, MAX_READING_ZOOM);
+    }
     this.plugin.noteDrawSettings = noteDrawSettings;
     this.plugin.scheduleSettingsSave?.();
   }
@@ -14965,119 +14976,120 @@ var PreviewDrawingController = class {
       this.scheduleEmbedRepair(0);
       return false;
     }
-    this.rememberReadingVirtualStyle(sizer, "min-height");
-    this.rememberReadingVirtualStyle(pusher, "margin-bottom");
-
-    const shown = sections.filter((section) => section?.shown !== false && section?.el);
-    const knownHeights = shown.map((section) => Number(section.height) || 0).filter((height) => height > 0);
-    const averageHeight = knownHeights.length ? knownHeights.reduce((sum, height) => sum + height, 0) / knownHeights.length : 48;
-    const topSpace = Math.max(0, Number(renderer.topSpace) || 0);
-    let cursor = topSpace;
-    const records = [];
-    for (const section of shown) {
-      const height = Math.max(1, Number(section.height) || averageHeight);
-      records.push({ section, start: cursor, end: cursor + height, height });
-      cursor += height;
-    }
-    const documentHeight = Math.max(1, cursor - topSpace, this.captureReadingLogicalSizerHeight(renderer));
-    const metrics = this.readingViewportMetrics();
-    const viewport = calculateVisualZoomLogicalWindow({
-      scrollTop: metrics.scrollTop,
-      viewportHeight: metrics.viewportHeight,
-      zoom,
-      origin: 0
-    });
-    const logicalTop = clamp(viewport.top, 0, Math.max(0, documentHeight - viewport.height));
-    const logicalBottom = logicalTop + viewport.height;
-    const buffer = Math.max(
-      240,
-      viewport.height * Math.max(0.5, Number(renderer.renderExtra) || 1),
-      (Number(renderer.renderExtraMinPx) || 0) / zoom
-    );
-    let visible = records.filter((record) => record.end >= logicalTop - buffer && record.start <= logicalBottom + buffer);
-    if (!visible.length && records.length) {
-      visible = [records.reduce((nearest, record) => {
-        const distance = Math.min(Math.abs(record.start - logicalTop), Math.abs(record.end - logicalTop));
-        return !nearest || distance < nearest.distance ? { record, distance } : nearest;
-      }, null).record];
-    }
-
-    const selection = this.previewEl.ownerDocument?.defaultView?.getSelection?.();
-    if (selection?.rangeCount) {
-      const range = selection.getRangeAt(0);
-      if (!range.collapsed && this.previewEl.contains(range.commonAncestorContainer)) {
-        visible = records.filter((record) => {
-          return visible.includes(record)
-            || record.section.el === range.startContainer
-            || record.section.el === range.endContainer
-            || record.section.el.contains?.(range.startContainer)
-            || record.section.el.contains?.(range.endContainer);
-        });
-      }
-    }
-    const selectedIndexes = visible.map((record) => records.indexOf(record)).filter((index) => index >= 0);
-    if (selectedIndexes.length > 1) {
-      const firstSelected = Math.min(...selectedIndexes);
-      const lastSelected = Math.max(...selectedIndexes);
-      visible = records.slice(firstSelected, lastSelected + 1);
-    }
-    visible.sort((a, b) => sections.indexOf(a.section) - sections.indexOf(b.section));
-    for (const record of visible) {
-      record.section.render?.();
-    }
-
-    const first = visible[0] || records[0];
-    const sectionElements = visible.map((record) => record.section.el);
-    const validSectionElements = sectionElements.length > 0 && sectionElements.every((element) => (
-      element
-      && element !== sizer
-      && element.ownerDocument === sizer.ownerDocument
-      && !element.contains?.(sizer)
-    ));
-    if (!validSectionElements || typeof sizer.setChildrenInPlace !== "function") {
+    this.guardReadingRendererVirtualDisplay(renderer);
+    return this.renderReadingFullDisplay(renderer, { rememberStyles: true });
+  }
+  // ★★★ 阅读缩放时整篇分区常驻 DOM，不再自建「虚拟窗口」。
+  //
+  // 旧实现只把视口附近的几个 section 留在 sizer 里，其余用 min-height /
+  // pusher margin 占位。但分区高度是 `renderer.measureSection()` 用
+  // `nextSibling.offsetTop - offsetTop` 算的 —— 兄弟节点被抽走后这个差值
+  // 就成了「当前分区 + 中间被抽走分区」的和（或反过来），而且 Obsidian 把
+  // 结果标成 computed 永久缓存。一次换视图/横竖屏抖动量到的 1407（真值
+  // 1231）被烧进 sections[].height，之后每次布局都按它摆 pusher，文字整体
+  // 相对画布（分母是固定的 documentHeight）偏移几十到几百像素。用户看到
+  // 的就是「换视图后整篇错位、上下滑动越滑越偏」。
+  //
+  // 现在：所有 shown 分区都挂着，pusher 归零、min-height 清掉，让浏览器
+  // 自然排版；因为兄弟关系完整，measureSection 量出来的又是真值。
+  renderReadingFullDisplay(renderer, options = {}) {
+    const sizer = renderer?.sizerEl;
+    const pusher = renderer?.pusherEl;
+    const sections = renderer?.sections || [];
+    if (!renderer || !sizer || !pusher || !sections.length || typeof sizer.setChildrenInPlace !== "function") {
       return false;
     }
+    if (options.rememberStyles) {
+      this.rememberReadingVirtualStyle(sizer, "min-height");
+      this.rememberReadingVirtualStyle(pusher, "margin-bottom");
+    }
+    const shown = sections.filter((section) => section && section.shown !== false && section.el);
+    if (!shown.length) {
+      return false;
+    }
+    for (const section of shown) {
+      if (!section.rendered) {
+        try {
+          section.render?.();
+        } catch (error) {
+          void error;
+        }
+      }
+    }
     const bottomSpacer = this.readingBottomSpacerHeight > 0 ? this.readingBottomSpacer : null;
-    const desiredChildren = [pusher, ...sectionElements, ...(bottomSpacer ? [bottomSpacer] : [])];
+    const desiredChildren = [pusher, ...shown.map((section) => section.el), ...(bottomSpacer ? [bottomSpacer] : [])];
     const currentChildren = Array.from(sizer.children || []);
     const childrenChanged = currentChildren.length !== desiredChildren.length
       || currentChildren.some((child, index) => child !== desiredChildren[index]);
+    const preservedScrollTop = Number(this.previewEl?.scrollTop) || 0;
     if (childrenChanged) {
       sizer.setChildrenInPlace(desiredChildren);
     }
-
-    const pusherOffset = Math.max(0, (first?.start || topSpace) - topSpace);
-    const pusherMargin = `${pusherOffset}px`;
-    if (pusher.style.marginBottom !== pusherMargin) {
-      pusher.style.marginBottom = pusherMargin;
+    if (pusher.style.marginBottom !== "0px") {
+      pusher.style.marginBottom = "0px";
     }
-    const minimumHeight = `${Math.max(0, documentHeight + Number(this.readingBottomSpacerHeight || 0) - 1)}px`;
-    if (sizer.style.minHeight !== minimumHeight) {
-      sizer.style.minHeight = minimumHeight;
+    if (sizer.style.minHeight) {
+      sizer.style.removeProperty("min-height");
     }
     sizer.setAttribute("data-note-draw-virtual-height", "true");
     pusher.setAttribute("data-note-draw-virtual-pusher", "true");
-
-    const visibleIndexes = visible.map((record) => sections.indexOf(record.section)).filter((index) => index >= 0);
-    const firstIndex = visibleIndexes[0] ?? 0;
-    const lastIndex = visibleIndexes[visibleIndexes.length - 1] ?? firstIndex;
-    const measureThrough = lastIndex === sections.length - 1 ? lastIndex : lastIndex - 1;
-    for (let index = firstIndex; index <= measureThrough; index += 1) {
-      if (sections[index]?.shown !== false && sections[index]?.el?.isConnected) {
-        renderer.measureSection?.(sections[index]);
+    for (let index = 0; index < sections.length; index += 1) {
+      const section = sections[index];
+      if (!section || section.shown === false || !section.el?.isConnected) {
+        continue;
+      }
+      if (index === sections.length - 1) {
+        section.height = section.el.offsetHeight;
+        section.computed = true;
+      } else {
+        try {
+          renderer.measureSection?.(section);
+        } catch (error) {
+          void error;
+        }
       }
     }
-    renderer.renderHighlights?.(firstIndex, lastIndex);
-    this.readingVirtualSectionsManaged = true;
-    const signature = visibleIndexes.join(",");
-    if (signature !== this.readingVirtualSectionSignature) {
-      this.readingVirtualSectionSignature = signature;
+    try {
+      renderer.renderHighlights?.(0, sections.length - 1);
+    } catch (error) {
+      void error;
     }
-    const hasRenderedAnchors = sectionElements.some((element) => element.querySelector?.("[data-note-draw-line-start]"));
+    if (this.previewEl && Math.abs((Number(this.previewEl.scrollTop) || 0) - preservedScrollTop) >= 1) {
+      this.previewEl.scrollTop = preservedScrollTop;
+    }
+    this.readingVirtualSectionsManaged = true;
+    this.readingVirtualSectionSignature = "full";
+    this.readingLogicalSizerHeight = Math.max(0, Number(sizer.scrollHeight) || 0);
+    const hasRenderedAnchors = shown.some((section) => section.el?.querySelector?.("[data-note-draw-line-start]"));
     if (this.noteFlowOperationPending && this.hasNoteFlowElements() && !hasRenderedAnchors) {
       this.scheduleMarkdownAnnotationRefresh({ layout: false });
     }
+    this.scheduleTextHighlightRealign(60);
     return true;
+  }
+  guardReadingRendererVirtualDisplay(renderer) {
+    if (!renderer || typeof renderer.updateVirtualDisplay !== "function" || renderer._noteDrawFullDisplayGuard) {
+      return;
+    }
+    const controller = this;
+    const original = renderer.updateVirtualDisplay;
+    renderer._noteDrawFullDisplayGuard = { original };
+    renderer.updateVirtualDisplay = function updateVirtualDisplayGuarded() {
+      if (controller.destroyed || Math.abs(controller.readingZoomScale() - 1) < 0.001) {
+        return original.apply(this, arguments);
+      }
+      return controller.renderReadingFullDisplay(renderer, { rememberStyles: false });
+    };
+  }
+  releaseReadingRendererVirtualDisplayGuard(renderer = this.readingPreviewRenderer()) {
+    if (!renderer?._noteDrawFullDisplayGuard) {
+      return;
+    }
+    const original = renderer._noteDrawFullDisplayGuard.original;
+    delete renderer._noteDrawFullDisplayGuard;
+    if (original) {
+      renderer.updateVirtualDisplay = original;
+    }
   }
   rememberReadingZoomStyles(element) {
     if (!element || this.readingZoomStyleState.has(element)) {
@@ -15254,6 +15266,7 @@ var PreviewDrawingController = class {
     }
     this.updateReadingZoomExtent(zoom, target);
     this.scheduleReadingVirtualSectionSync();
+    this.scheduleTextHighlightRealign(140);
     return true;
   }
   clearReadingZoomStyles() {
@@ -18213,6 +18226,528 @@ var PreviewDrawingController = class {
     // ★ 冻结：高亮保持已存的几何。原先它会按「猜到的行」重算整条笔迹，
     // 猜错就把笔迹压扁或推到左边缘 —— 已完成的涂鸦被自动改坏。
     return false;
+  }
+  cancelTextHighlightRealign() {
+    if (this.textHighlightRealignTimer !== null) {
+      window.clearTimeout(this.textHighlightRealignTimer);
+      this.textHighlightRealignTimer = null;
+    }
+  }
+  scheduleTextHighlightRealign(delay = 100) {
+    if (this.destroyed || this.surfaceType !== "preview" || this.embeddedSurface) {
+      return false;
+    }
+    if (this.textHighlightRealignTimer !== null) {
+      window.clearTimeout(this.textHighlightRealignTimer);
+    }
+    this.textHighlightRealignTimer = window.setTimeout(() => {
+      this.textHighlightRealignTimer = null;
+      if (this.destroyed) {
+        return;
+      }
+      // Fonts fallback → custom font swaps midway through a cold start, which
+      // changes every text rect width/height. Realigning against that state
+      // bakes a half-loaded layout into the drawing.
+      if (typeof document !== "undefined" && document.fonts && document.fonts.status !== "loaded") {
+        this.scheduleTextHighlightRealign(200);
+        return;
+      }
+      try {
+        this.realignTextHighlightsToRenderedText();
+      } catch (error) {
+        console.error(`[${PLUGIN_ID}] Failed to realign text highlights`, error);
+      }
+    }, Math.max(0, Number(delay) || 0));
+    return true;
+  }
+  textHighlightLineBands(element, docYOf, docXOf, scaleY) {
+    const bands = [];
+    const doc = element?.ownerDocument;
+    if (!doc?.createTreeWalker || !doc.createRange) {
+      return bands;
+    }
+    const walker = doc.createTreeWalker(element, 4);
+    let node = walker.nextNode();
+    while (node) {
+      if (String(node.nodeValue || "").trim()) {
+        const range = doc.createRange();
+        range.selectNodeContents(node);
+        for (const rect of Array.from(range.getClientRects())) {
+          if (!rect || rect.width <= 1 || rect.height <= 1) {
+            continue;
+          }
+          const top = docYOf(rect.top);
+          const height = (rect.bottom - rect.top) / Math.max(0.01, scaleY);
+          const left = docXOf(rect.left);
+          const right = docXOf(rect.right);
+          let band = bands.find((item) => Math.abs(item.top - top) < 4);
+          if (!band) {
+            band = { top, height, left, right };
+            bands.push(band);
+          } else {
+            band.top = Math.min(band.top, top);
+            band.height = Math.max(band.height, height);
+            band.left = Math.min(band.left, left);
+            band.right = Math.max(band.right, right);
+          }
+        }
+      }
+      node = walker.nextNode();
+    }
+    bands.sort((a, b) => a.top - b.top);
+    return bands;
+  }
+  // ★★★ 文字高亮必须贴在它高亮的文字上。
+  //
+  // 高亮存的是「绝对文档坐标」，而文档版式会因为属性面板展开/换视图/字体
+  // 重排而改变，原来的坐标就不再落在同一行字上。这里按锚点里的 textHint
+  // 在当前渲染出来的 DOM 里重新找到那个段落，再按它真实的文字行带把高亮
+  // 平移（并沿行宽重算 x），同时用找到的行对把其余笔迹按分段线性映射一起
+  // 挪过去 —— 只改位置，不改形状。
+  realignTextHighlightsToRenderedText() {
+    if (this.destroyed || this.surfaceType !== "preview" || this.embeddedSurface
+      || !this.previewEl?.isConnected || !this.drawingsLoaded || !this.drawingData?.strokes?.length) {
+      return false;
+    }
+    if (this.pointerDown || this.draggingStroke || this.resizingSelection
+      || this.dragTransactionPending || this.currentStroke || this.currentEditor) {
+      return false;
+    }
+    if (this.active && this.toolMode !== TOOL_SELECT) {
+      return false;
+    }
+    const renderer = this.readingPreviewRenderer();
+    const sizer = renderer?.sizerEl || rootPreviewSizer(this.previewEl);
+    const sections = renderer?.sections || [];
+    if (!renderer || !sizer || !sections.length || !this.canvas?.isConnected) {
+      return false;
+    }
+    // 只在「整篇分区都在 DOM 里」时动手：缺分区时量出来的行带不完整，
+    // 会把高亮贴到错误的行上。
+    const shownSections = sections.filter((section) => section && section.shown !== false && section.el);
+    if (!shownSections.length || shownSections.some((section) => !section.el.isConnected)) {
+      return false;
+    }
+    // ★ 只认「版面已经稳定」的帧：同一份分区高度/属性面板高度/宽度在两次
+    // （间隔 260ms）测量里完全一致才动手。冷启动首帧里组件刚插进 DOM，
+    // 文字还没排版成行（每个文本节点只有一个 rect），这时对齐会把所有高亮
+    // 压到各段第一行并把偏移烧进磁盘 —— 重启后「有些往右、有些往下」就是它。
+    const metadataEl = this.previewEl.querySelector?.(".metadata-container");
+    const layoutSignature = [
+      shownSections.length,
+      Math.round(Number(sizer.offsetHeight) || 0),
+      Math.round(Number(sizer.scrollHeight) || 0),
+      Math.round(shownSections.reduce((sum, section) => sum + (Number(section.el.offsetHeight) || 0), 0)),
+      Math.round(Number(metadataEl?.getBoundingClientRect?.().height) || 0),
+      Math.round(Number(renderer.topSpace) || 0),
+      Math.round(Number(this.previewEl.clientWidth) || 0)
+    ].join(":");
+    if (this.textHighlightRealignSignature !== layoutSignature) {
+      this.textHighlightRealignSignature = layoutSignature;
+      this.scheduleTextHighlightRealign(260);
+      return false;
+    }
+    const canvasRect = this.canvas.getBoundingClientRect();
+    if (!(canvasRect.height > 1) || !(canvasRect.width > 1)) {
+      return false;
+    }
+    const scaleY = canvasRect.height / Math.max(1, this.canvasRenderHeight);
+    const scaleX = canvasRect.width / Math.max(1, this.canvasWidth());
+    const docYOf = (clientY) => (clientY - canvasRect.top) / scaleY + this.canvasWindowTop;
+    const docXOf = (clientX) => (clientX - canvasRect.left) / scaleX;
+    const oldHeight = Math.max(1, this.canvasHeight());
+    const canvasWidth = Math.max(1, this.canvasWidth());
+    let layoutBottom = 0;
+    for (const section of shownSections) {
+      const rect = section.el.getBoundingClientRect?.();
+      if (rect && rect.height > 0) {
+        layoutBottom = Math.max(layoutBottom, docYOf(rect.bottom));
+      }
+    }
+    if (!(layoutBottom > 50)) {
+      return false;
+    }
+    const matchText = (value) => String(value || "").toLocaleLowerCase().replace(/[^\p{L}\p{N}]+/gu, "");
+    // 按「块 owner → 行桶」收集文字行，跟 captureTextHighlightAnchor 用的
+    // collectTextLineRectsBelowCanvas 完全同一套归并规则（同一个 owner 的
+    // 叶子文字元素，按 top 归到同一行，行内合并左右边界）。这样 anchor 里的
+    // lineIndex 和 u 在这里仍然是同一套坐标系。
+    const owners = [];
+    const ownerByElement = /* @__PURE__ */ new Map();
+    const ownerFor = (element) => {
+      if (!element) {
+        return null;
+      }
+      const ownerEl = element.closest?.("[data-note-draw-markdown-block-id]") || element;
+      let owner = ownerByElement.get(ownerEl);
+      if (!owner) {
+        owner = { el: ownerEl, text: "", bands: [] };
+        ownerByElement.set(ownerEl, owner);
+        owners.push(owner);
+      }
+      return owner;
+    };
+    const addBucket = (item, rect) => {
+      const tolerance = Math.max(2, Math.min(rect.height, 28) * 0.45);
+      const bucket = item.bands.find((candidate) => Math.abs(candidate.top - rect.top) <= tolerance);
+      if (bucket) {
+        bucket.left = Math.min(bucket.left, rect.left);
+        bucket.top = Math.min(bucket.top, rect.top);
+        bucket.right = Math.max(bucket.right, rect.right);
+        bucket.bottom = Math.max(bucket.bottom, rect.bottom);
+        bucket.edges.push(rect.left, rect.right);
+        return;
+      }
+      item.bands.push({ left: rect.left, top: rect.top, right: rect.right, bottom: rect.bottom, edges: [rect.left, rect.right] });
+    };
+    for (const section of shownSections) {
+      const textElements = Array.from(section.el?.querySelectorAll?.(MARKDOWN_TEXT_SELECTOR) || []);
+      if (section.el?.matches?.(MARKDOWN_TEXT_SELECTOR)) {
+        textElements.unshift(section.el);
+      }
+      for (const element of textElements) {
+        if (element.querySelector?.(MARKDOWN_TEXT_SELECTOR)) {
+          continue;
+        }
+        if (element.closest?.(NOTEDRAW_OWNED_MUTATION_SELECTOR) || element.closest?.(WEBVIEW_BLOCKED_EDIT_SELECTOR)) {
+          continue;
+        }
+        const owner = ownerFor(element);
+        if (!owner) {
+          continue;
+        }
+        if (!owner.text) {
+          owner.text = matchText(owner.el?.textContent || "");
+        }
+        let count = 0;
+        const walker = activeDocument.createTreeWalker(element, 4);
+        let node = walker.nextNode();
+        while (node) {
+          if (String(node.nodeValue || "").trim()) {
+            const range = activeDocument.createRange();
+            range.selectNodeContents(node);
+            for (const rect of Array.from(range.getClientRects())) {
+              if (!rect || rect.width <= 1 || rect.height <= 1) {
+                continue;
+              }
+              addBucket(owner, rect);
+              count += 1;
+            }
+          }
+          node = walker.nextNode();
+        }
+        if (!count) {
+          const rect = element.getBoundingClientRect?.();
+          if (rect && rect.width > 1 && rect.height > 1) {
+            addBucket(owner, rect);
+          }
+        }
+      }
+    }
+    const candidates = owners.filter((owner) => owner.text && owner.bands.length);
+    for (const owner of candidates) {
+      owner.bands.sort((a, b) => a.top - b.top || a.left - b.left);
+      for (const band of owner.bands) {
+        band.top = docYOf(band.top);
+        band.bottom = docYOf(band.bottom);
+        band.left = docXOf(band.left);
+        band.right = docXOf(band.right);
+        band.height = Math.max(0, band.bottom - band.top);
+        band.edges = (band.edges || []).map((value) => docXOf(value));
+      }
+    }
+    if (!candidates.length) {
+      return false;
+    }
+    const strokes = this.drawingData.strokes || [];
+    const plans = [];
+    const pairs = [];
+    let highlightCount = 0;
+    for (const stroke of strokes) {
+      if (!this.isTextHighlightStroke(stroke) || normalizeNoteFlow(stroke.noteFlow)?.enabled) {
+        continue;
+      }
+      const anchor = normalizeTextHighlightAnchor(stroke.textAnchor);
+      const hint = matchText(anchor?.textHint || "");
+      const points = stroke.points || [];
+      if (!points.length || !hint) {
+        continue;
+      }
+      highlightCount += 1;
+      const oldDocY = points.reduce((sum, point) => sum + (Number(point?.y) || 0), 0) / points.length * oldHeight;
+      const probe = hint.slice(0, 32);
+      let best = null;
+      for (const owner of candidates) {
+        let score = 0;
+        const limit = Math.min(probe.length, owner.text.length);
+        while (score < limit && probe[score] === owner.text[score]) {
+          score += 1;
+        }
+        if (score < 8) {
+          continue;
+        }
+        const exactBonus = owner.text.length <= hint.length + 16 ? 4 : 0;
+        const distance = Math.abs(((owner.bands[0].top + owner.bands[0].bottom) / 2) - oldDocY);
+        const rank = score + exactBonus;
+        if (!best || rank > best.rank || (rank === best.rank && distance < best.distance)) {
+          best = { owner, rank, distance };
+        }
+      }
+      if (!best) {
+        continue;
+      }
+      const bands = best.owner.bands;
+      let bandIndex = -1;
+      if (Number.isInteger(anchor.lineIndex) && anchor.lineIndex >= 0) {
+        // 锚点记录了行号就只认这一行：查不到说明这一帧的分区还没排版成行
+        // （冷启动首帧每个文本节点只有一个 rect），跳过而不是退回第 0 行。
+        if (anchor.lineIndex >= bands.length) {
+          continue;
+        }
+        bandIndex = anchor.lineIndex;
+      } else {
+        let nearest = 1e9;
+        for (let index = 0; index < bands.length; index += 1) {
+          const distance = Math.abs(bands[index].top + bands[index].height * 0.58 - oldDocY);
+          if (distance < nearest) {
+            nearest = distance;
+            bandIndex = index;
+          }
+        }
+      }
+      const band = bands[bandIndex];
+      if (!band || !(band.height > 4) || band.height > 64) {
+        continue;
+      }
+      const targetCenter = band.top + band.height * 0.58;
+      if (Math.abs(targetCenter - oldDocY) > Math.max(1600, oldHeight * 0.65)) {
+        continue;
+      }
+      const bandWidth = Math.max(1, band.right - band.left);
+      if (!Number.isFinite(band.left) || !(bandWidth > 4)) {
+        continue;
+      }
+      plans.push({
+        stroke,
+        anchor,
+        band,
+        bandIndex,
+        edges: Array.isArray(band.edges) ? band.edges : [],
+        ownerId: best.owner.el?.dataset?.noteDrawMarkdownBlockId || anchor.ownerId || "",
+        ownerEl: best.owner.el
+      });
+      pairs.push({ oldY: oldDocY, newY: targetCenter });
+    }
+    if (!plans.length) {
+      return false;
+    }
+    // 解析率过低 = 这一帧的版面不完整（分区没排版 / 文字还没成行），整次放弃。
+    if (plans.length < Math.max(1, Math.ceil(highlightCount * 0.6))) {
+      this.textHighlightRealignSignature = "";
+      this.scheduleTextHighlightRealign(260);
+      return false;
+    }
+    pairs.sort((a, b) => a.oldY - b.oldY);
+    const uniquePairs = [];
+    for (const pair of pairs) {
+      const last = uniquePairs[uniquePairs.length - 1];
+      if (last && Math.abs(last.oldY - pair.oldY) < 6) {
+        last.newY = (last.newY + pair.newY) / 2;
+      } else {
+        uniquePairs.push({ oldY: pair.oldY, newY: pair.newY });
+      }
+    }
+    // 行对必须保序：旧的 y 从小到大，新找到的行也应该从小到大。乱序说明
+    // 匹配到了错的段落，宁可不动。
+    for (let index = 1; index < uniquePairs.length; index += 1) {
+      if (uniquePairs[index].newY < uniquePairs[index - 1].newY - 24) {
+        this.textHighlightRealignSignature = "";
+        this.scheduleTextHighlightRealign(260);
+        return false;
+      }
+    }
+    const mapDocY = (value) => {
+      if (!Number.isFinite(value) || uniquePairs.length === 0) {
+        return value;
+      }
+      const first = uniquePairs[0];
+      const last = uniquePairs[uniquePairs.length - 1];
+      if (value <= first.oldY) {
+        return first.newY + (value - first.oldY);
+      }
+      if (value >= last.oldY) {
+        return last.newY + (value - last.oldY);
+      }
+      for (let index = 1; index < uniquePairs.length; index += 1) {
+        const right = uniquePairs[index];
+        const left = uniquePairs[index - 1];
+        if (value <= right.oldY) {
+          const t = (value - left.oldY) / Math.max(1e-3, right.oldY - left.oldY);
+          return left.newY + (right.newY - left.newY) * t;
+        }
+      }
+      return value;
+    };
+    const planByStroke = /* @__PURE__ */ new Map();
+    for (const plan of plans) {
+      planByStroke.set(plan.stroke, plan);
+    }
+    let maxDocY = layoutBottom;
+    for (const stroke of strokes) {
+      if (normalizeNoteFlow(stroke.noteFlow)?.enabled) {
+        continue;
+      }
+      const plan = planByStroke.get(stroke);
+      const points = stroke.points || [];
+      if (plan) {
+        const oldCenter = points.reduce((sum, point) => sum + (Number(point?.y) || 0), 0) / Math.max(1, points.length) * oldHeight;
+        const targetCenter = plan.band.top + plan.band.height * 0.58;
+        for (const point of points) {
+          const docY = (Number(point?.y) || 0) * oldHeight + targetCenter - oldCenter;
+          maxDocY = Math.max(maxDocY, docY);
+        }
+      } else {
+        for (const point of points) {
+          maxDocY = Math.max(maxDocY, mapDocY((Number(point?.y) || 0) * oldHeight));
+        }
+      }
+    }
+    const newHeight = Math.max(Math.ceil(layoutBottom + 96), Math.ceil(maxDocY + 48), 64);
+    let moved = Math.abs(newHeight - oldHeight) >= 1;
+    for (const stroke of strokes) {
+      if (normalizeNoteFlow(stroke.noteFlow)?.enabled) {
+        continue;
+      }
+      const plan = planByStroke.get(stroke);
+      const points = stroke.points || [];
+      if (!points.length) {
+        continue;
+      }
+      if (plan) {
+        const oldCenter = points.reduce((sum, point) => sum + (Number(point?.y) || 0), 0) / Math.max(1, points.length) * oldHeight;
+        const targetCenter = plan.band.top + plan.band.height * 0.58;
+        const deltaY = targetCenter - oldCenter;
+        // ★★★ x 永远不动。
+        //
+        // 之前这里按 anchor.u × 当前行宽 重算 x —— 只要哪一帧量出来的行宽
+        // 和落笔时差一点（字体回退、换行、缩放），每个笔迹就会按自己的 u
+        // 偏不同的量（u 越大偏越多），而且这个偏差被写回磁盘固化，重启后
+        // 越积越明显。用户看到的就是「有的偏多有的偏少、有的往左」。
+        // 现在只修正 y（文字真的换行了才需要动），x 保持落笔时的值。
+        for (let index = 0; index < points.length; index += 1) {
+          const point = points[index];
+          const docY = (Number(point?.y) || 0) * oldHeight + deltaY;
+          const nextY = clamp(docY / newHeight, 0, 1);
+          if (Math.abs(nextY - (Number(point?.y) || 0)) * newHeight > 0.4) {
+            moved = true;
+          }
+          point.y = nextY;
+          if (point.anchor) {
+            point.anchor.y = nextY;
+            point.anchor.docY = docY;
+          }
+        }
+        // ★ 端点轻轻吸附到字符边界（上限 7px，也就是半个字）。
+        // 落笔时手一抖 / 缩放取整都会让高亮起止落在字中间，用户看到的就是
+        // 「有的偏多有的偏少」。只做 ≤7px 的最近边界吸附，不会把整条挪跑。
+        const snapEdges = plan.edges || [];
+        if (snapEdges.length >= 2) {
+          const xs = points.map((point) => (Number(point?.x) || 0) * canvasWidth);
+          const left = Math.min(...xs);
+          const right = Math.max(...xs);
+          const nearestEdge = (value) => snapEdges.reduce((best, edge) => (Math.abs(edge - value) < Math.abs(best - value) ? edge : best), snapEdges[0]);
+          // ★ 只有「已经离边界 ≤7px」才吸过去；离得远就原样不动。
+          // 之前是把位移 clamp 到 ±7 后照移 —— 每次 realign 都挪 7px，
+          // 几次触发叠加起来就把整条一路推到行首/行尾（用户看到的整条跑偏）。
+          const snapShift = (delta) => (Math.abs(delta) <= 7 ? delta : 0);
+          const dLeft = snapShift(nearestEdge(left) - left);
+          const dRight = snapShift(nearestEdge(right) - right);
+          if (Math.abs(dLeft) >= 0.4 || Math.abs(dRight) >= 0.4) {
+            const span = Math.max(1, right - left);
+            for (const point of points) {
+              const docX = (Number(point?.x) || 0) * canvasWidth;
+              const t = clamp((docX - left) / span, 0, 1);
+              const nextDocX = docX + dLeft + (dRight - dLeft) * t;
+              const nextX = clamp(nextDocX / canvasWidth, 0, 1);
+              if (Math.abs(nextX - (Number(point?.x) || 0)) * canvasWidth > 0.05) {
+                moved = true;
+              }
+              point.x = nextX;
+              if (point.anchor) {
+                point.anchor.x = nextX;
+                if (Number.isFinite(Number(point.anchor.docX))) {
+                  point.anchor.docX = nextDocX;
+                }
+              }
+            }
+            if (stroke.layout?.box) {
+              stroke.layout.box.x += dLeft;
+            }
+          }
+        }
+        if (plan.anchor) {
+          plan.anchor.mode = "hard";
+          plan.anchor.lineIndex = plan.bandIndex;
+          if (plan.ownerId) {
+            plan.anchor.ownerId = plan.ownerId;
+            plan.anchor.blockId = plan.ownerId;
+          }
+          stroke.textAnchor = plan.anchor;
+        }
+        this.translateStrokeLayoutDocY(stroke, (value) => value + deltaY, newHeight, oldHeight);
+        continue;
+      }
+      for (const point of points) {
+        const oldDocY = (Number(point?.y) || 0) * oldHeight;
+        const docY = mapDocY(oldDocY);
+        const nextY = clamp(docY / newHeight, 0, 1);
+        if (Math.abs(nextY - (Number(point?.y) || 0)) * newHeight > 0.4) {
+          moved = true;
+        }
+        point.y = nextY;
+        if (point.anchor) {
+          point.anchor.y = nextY;
+          point.anchor.docY = docY;
+        }
+      }
+      this.translateStrokeLayoutDocY(stroke, mapDocY, newHeight, oldHeight);
+    }
+    if (!moved) {
+      return false;
+    }
+    this.drawingData.documentHeight = newHeight;
+    this.captureCanonicalProjectionSource?.();
+    this.invalidateStaticCache();
+    this.plugin.scheduleDrawingSave(this.file, this.drawingData, { userOperation: true });
+    this.scheduleResize({ layout: false, measure: true });
+    this.requestRender(true);
+    return true;
+  }
+  translateStrokeLayoutDocY(stroke, mapValue, newHeight, oldHeight) {
+    const layout = stroke?.layout;
+    if (!layout) {
+      return;
+    }
+    const ratio = (value) => clamp(Number(value) || 0, 0, 1);
+    if (layout.box) {
+      const nextY = mapValue(Number(layout.box.y) || 0);
+      if (Number.isFinite(nextY)) {
+        layout.box.y = nextY;
+      }
+    }
+    for (const corner of Object.values(layout.corners || {})) {
+      if (!corner) {
+        continue;
+      }
+      const docY = ratio(corner.y) * oldHeight;
+      const nextY = mapValue(docY);
+      if (Number.isFinite(nextY)) {
+        corner.y = clamp(nextY / newHeight, 0, 1);
+      }
+    }
+    if (layout.sourceFrame && Number.isFinite(Number(layout.sourceFrame.documentHeight))) {
+      layout.sourceFrame.documentHeight = newHeight;
+    }
   }
   syncDraggedTextHighlightAnchors() {
     const ownerIds = new Set(Array.from(this.dragMarkdownOriginalElements?.keys?.() || []));

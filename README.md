@@ -367,7 +367,35 @@ The current package focuses on the local Obsidian plugin runtime. The API and DO
 
 ## Version
 
-Current version: `5.0.4`.
+Current version: `5.1.9`.
+
+### 5.1.5–5.1.9 — 重启后「有的偏左有的偏右」：realign 不再重写 x，只做 ≤7px 端点吸附
+
+- **根因**：5.1.2 的 `realignTextHighlightsToRenderedText` 会用 `anchor.u × 当前行宽` 重算每个点的 x。
+  行宽只要差一点（字体回退/换行/缩放），每个笔迹按各自的 u 偏不同的量，且这个偏差被写回磁盘 ——
+  重启后越积越明显，「有的偏多有的偏少、甚至往左」。5.1.4 之前的冷启动首帧还会把 `lineIndex`
+  全部压成 0 并写盘。
+- **5.1.5**：realign 加三道闸 —— 字体未 `document.fonts.status === "loaded"` 不跑；版面签名
+  （分区高度/属性面板高度/宽度）两次测量一致才跑；高亮解析率 < 60% 或行对乱序整次放弃。
+  锚点有 `lineIndex` 就必须命中该行，不再退回第 0 行。
+- **5.1.6–5.1.7**：realign **只修 y**（文字换行/属性折叠时跟着走），**x 一律保持落笔值**。
+- **5.1.8–5.1.9**：端点吸附到字符边界，但**只有原本离边界 ≤7px 才吸**；超出的不动
+  （5.1.8 把位移 clamp 到 ±7 后照移，每次 realign 叠加 7px 会把整条推到行首/行尾，5.1.9 修掉）。
+- 数据侧：对 `今日优选` 的高亮做了一次整体左移 11.7px（≈一个汉字）纠正 5.1.4 留下的偏移，
+  之后 realign 幂等（连续跑两次 0 变化），冷重启后文件字节不变。
+
+### 5.1.1–5.1.4 — 阅读缩放不再自建虚拟窗口；文字高亮重新贴回文字
+
+- **5.1.1 阅读视图整篇分区常驻**（`renderReadingFullDisplay` + `guardReadingRendererVirtualDisplay`）：
+  旧的 `syncReadingVirtualSections` 会只留视口附近几个 section、其余用 pusher / min-height 占位，
+  Obsidian 的 `measureSection()` 按 `nextSibling.offsetTop` 量高，兄弟被抽走后量到的是「跨分区」的假值
+  （1407 vs 真值 1231）并被 `computed` 永久缓存 → 换视图/上下滑动时文字相对画布（分母固定 documentHeight）
+  整体偏移几十到几百像素。现在整篇 section 都挂在 sizer 里，pusher 归零、min-height 清掉，并接管
+  `renderer.updateVirtualDisplay`，量高回到真实值。
+- **5.1.2–5.1.4 文字高亮自动贴回文字**（`realignTextHighlightsToRenderedText`）：
+  高亮存的是绝对文档坐标，属性面板展开/换视图后不再落在原文字上。现在按 `textHint` 在当前 DOM 里重新
+  找段落（与采集用同一套「owner → 行桶」归并，lineIndex 与 u 坐标一致），按真实行带平移并沿行宽重算 x，
+  其余笔迹按找到的行对做分段线性映射；documentHeight 跟着重算并写盘。
 
 ### 5.0.4 — 第二个魔法棒来自另一篇笔记的控制器
 
