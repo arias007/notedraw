@@ -15026,7 +15026,7 @@ var PreviewDrawingController = class {
       sizer.setChildrenInPlace(desiredChildren);
     }
     if (pusher.style.marginBottom !== "0px") {
-      pusher.style.marginBottom = "0px";
+      pusher.style.setProperty("margin-bottom", "0px");
     }
     if (sizer.style.minHeight) {
       sizer.style.removeProperty("min-height");
@@ -15071,14 +15071,13 @@ var PreviewDrawingController = class {
     if (!renderer || typeof renderer.updateVirtualDisplay !== "function" || renderer._noteDrawFullDisplayGuard) {
       return;
     }
-    const controller = this;
     const original = renderer.updateVirtualDisplay;
     renderer._noteDrawFullDisplayGuard = { original };
-    renderer.updateVirtualDisplay = function updateVirtualDisplayGuarded() {
-      if (controller.destroyed || Math.abs(controller.readingZoomScale() - 1) < 0.001) {
-        return original.apply(this, arguments);
+    renderer.updateVirtualDisplay = (...args) => {
+      if (this.destroyed || Math.abs(this.readingZoomScale() - 1) < 0.001) {
+        return original.apply(renderer, args);
       }
-      return controller.renderReadingFullDisplay(renderer, { rememberStyles: false });
+      return this.renderReadingFullDisplay(renderer, { rememberStyles: false });
     };
   }
   releaseReadingRendererVirtualDisplayGuard(renderer = this.readingPreviewRenderer()) {

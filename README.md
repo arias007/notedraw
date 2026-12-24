@@ -367,7 +367,13 @@ The current package focuses on the local Obsidian plugin runtime. The API and DO
 
 ## Version
 
-Current version: `5.1.9`.
+Current version: `5.1.10`.
+
+### 5.1.10 — community review 修 lint（5.1.9 被 no-static-styles-assignment 拦下）
+
+- `renderReadingFullDisplay` 里 `pusher.style.marginBottom = "0px"` 改成 `setProperty("margin-bottom", "0px")`；
+- `guardReadingRendererVirtualDisplay` 用箭头函数捕获 `this`，去掉 `const controller = this` 警告。
+- 行为不变；上一版被自动化审核判 Failed 的错误只有这一条。
 
 ### 5.1.5–5.1.9 — 重启后「有的偏左有的偏右」：realign 不再重写 x，只做 ≤7px 端点吸附
 
